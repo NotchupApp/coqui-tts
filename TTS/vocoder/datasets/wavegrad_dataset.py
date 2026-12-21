@@ -53,6 +53,16 @@ class WaveGradDataset(Dataset):
         self.cache = self.manager.list()
         self.cache += [None for _ in range(len(self.item_list))]
 
+    def __getstate__(self):
+        # Exclude manager from pickling - the cache proxy itself is picklable
+        # and will communicate with the Manager server in the main process
+        state = self.__dict__.copy()
+        state.pop("manager", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
     @staticmethod
     def find_wav_files(path):
         return glob.glob(os.path.join(path, "**", "*.wav"), recursive=True)
@@ -133,8 +143,8 @@ class WaveGradDataset(Dataset):
     def collate_full_clips(batch):
         """This is used in tune_wavegrad.py.
         It pads sequences to the max length."""
-        max_mel_length = max([b[0].shape[1] for b in batch]) if len(batch) > 1 else batch[0][0].shape[1]
-        max_audio_length = max([b[1].shape[0] for b in batch]) if len(batch) > 1 else batch[0][1].shape[0]
+        max_mel_length = max(b[0].shape[1] for b in batch) if len(batch) > 1 else batch[0][0].shape[1]
+        max_audio_length = max(b[1].shape[0] for b in batch) if len(batch) > 1 else batch[0][1].shape[0]
 
         mels = torch.zeros([len(batch), batch[0][0].shape[0], max_mel_length])
         audios = torch.zeros([len(batch), max_audio_length])

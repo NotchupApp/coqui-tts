@@ -7,8 +7,8 @@ from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+import soundfile as sf
 import torch
-import torchaudio
 import tqdm
 from torch.utils.data import Dataset
 
@@ -17,10 +17,6 @@ from TTS.utils.audio import AudioProcessor
 from TTS.utils.audio.numpy_transforms import compute_energy as calculate_energy
 
 logger = logging.getLogger(__name__)
-
-# to prevent too many open files error as suggested here
-# https://github.com/pytorch/pytorch/issues/11201#issuecomment-421146936
-torch.multiprocessing.set_sharing_strategy("file_system")
 
 
 def _parse_sample(item):
@@ -57,7 +53,7 @@ def get_audio_size(audiopath: str | os.PathLike[Any]) -> int:
         raise RuntimeError(msg)
 
     try:
-        return torchaudio.info(audiopath).num_frames
+        return sf.info(audiopath).frames
     except RuntimeError as e:
         msg = f"Failed to decode {audiopath}"
         raise RuntimeError(msg) from e
@@ -103,9 +99,9 @@ class TTSDataset(Dataset):
         return_wav: bool = False,
         batch_group_size: int = 0,
         min_text_len: int = 0,
-        max_text_len: int = float("inf"),
+        max_text_len: int | None = None,
         min_audio_len: int = 0,
-        max_audio_len: int = float("inf"),
+        max_audio_len: int | None = None,
         phoneme_cache_path: str | None = None,
         precompute_num_workers: int = 0,
         speaker_id_mapping: dict | None = None,
@@ -148,15 +144,15 @@ class TTSDataset(Dataset):
             min_text_len (int): Minimum length of input text to be used. All shorter samples will be ignored.
                 Defaults to 0.
 
-            max_text_len (int): Maximum length of input text to be used. All longer samples will be ignored.
-                Defaults to float("inf").
+            max_text_len (int, optional): Maximum length of input text to be used. All longer samples will be
+                ignored. Defaults to None (no limit).
 
             min_audio_len (int): Minimum length of input audio to be used. All shorter samples will be ignored.
                 Defaults to 0.
 
-            max_audio_len (int): Maximum length of input audio to be used. All longer samples will be ignored.
-                The maximum length in the dataset defines the VRAM used in the training. Hence, pay attention to
-                this value if you encounter an OOM error in training. Defaults to float("inf").
+            max_audio_len (int, optional): Maximum length of input audio to be used. All longer samples will be
+                ignored. The maximum length in the dataset defines the VRAM used in the training. Hence, pay
+                attention to this value if you encounter an OOM error in training. Defaults to None (no limit).
 
             phoneme_cache_path (str): Path to cache computed phonemes. It writes phonemes of each sample to a
                 separate file. Defaults to None.
@@ -290,11 +286,11 @@ class TTSDataset(Dataset):
     def get_attn_mask(attn_file):
         return np.load(attn_file)
 
-    def get_token_ids(self, idx, text):
+    def get_token_ids(self, idx, text, language):
         if self.tokenizer.use_phonemes:
             token_ids = self.get_phonemes(idx, text)["token_ids"]
         else:
-            token_ids = self.tokenizer.text_to_ids(text)
+            token_ids = self.tokenizer.text_to_ids(text, language)
         return np.array(token_ids, dtype=np.int32)
 
     def load_data(self, idx) -> dict[str, Any]:
@@ -309,7 +305,7 @@ class TTSDataset(Dataset):
             wav = noise_augment_audio(wav)
 
         # get token ids
-        token_ids = self.get_token_ids(idx, item["text"])
+        token_ids = self.get_token_ids(idx, item["text"], item["language"])
 
         # get pre-computed attention maps
         attn = None
@@ -319,7 +315,7 @@ class TTSDataset(Dataset):
         # after phonemization the text length may change
         # this is a shareful 🤭 hack to prevent longer phonemes
         # TODO: find a better fix
-        if len(token_ids) > self.max_text_len or len(wav) < self.min_audio_len:
+        if (self.max_text_len is not None and len(token_ids) > self.max_text_len) or len(wav) < self.min_audio_len:
             self.rescue_item_idx += 1
             return self.load_data(self.rescue_item_idx)
 
@@ -345,29 +341,27 @@ class TTSDataset(Dataset):
             "audio_unique_name": item["audio_unique_name"],
         }
 
-    @staticmethod
-    def _compute_lengths(samples):
+    def _compute_lengths(self, samples):
         new_samples = []
-        for item in samples:
+        for item in tqdm.tqdm(samples):
             try:
                 audio_length = get_audio_size(item["audio_file"])
             except RuntimeError:
                 logger.warning("Failed to compute length, skipping %s", item["audio_file"])
                 continue
-            text_lenght = len(item["text"])
             item["audio_length"] = audio_length
-            item["text_length"] = text_lenght
+            item["text_length"] = len(item["text"])
             new_samples += [item]
         return new_samples
 
     @staticmethod
-    def filter_by_length(lengths: list[int], min_len: int, max_len: int):
+    def filter_by_length(lengths: list[int], min_len: int, max_len: int | None) -> tuple[list[int], list[int]]:
         idxs = np.argsort(lengths)  # ascending order
         ignore_idx = []
         keep_idx = []
         for idx in idxs:
             length = lengths[idx]
-            if length < min_len or length > max_len:
+            if length < min_len or (max_len is not None and length > max_len):
                 ignore_idx.append(idx)
             else:
                 keep_idx.append(idx)
@@ -746,7 +740,7 @@ class F0Dataset:
         self,
         samples: list[list] | list[dict],
         ap: "AudioProcessor",
-        audio_config=None,  # pylint: disable=unused-argument
+        audio_config=None,
         cache_path: str | None = None,
         precompute_num_workers: int = 0,
         normalize_f0: bool = True,
@@ -809,10 +803,9 @@ class F0Dataset:
     def create_pitch_file_path(file_name: str, cache_path: str) -> str:
         return os.path.join(cache_path, file_name + "_pitch.npy")
 
-    @staticmethod
-    def _compute_and_save_pitch(ap, wav_file, pitch_file=None):
-        wav = ap.load_wav(wav_file)
-        pitch = ap.compute_f0(wav)
+    def _compute_and_save_pitch(self, wav_file, pitch_file=None) -> np.ndarray:
+        wav = self.ap.load_wav(wav_file)
+        pitch = self.ap.compute_f0(wav)
         if pitch_file:
             np.save(pitch_file, pitch)
         return pitch
@@ -843,11 +836,11 @@ class F0Dataset:
         pitch[zero_idxs] = 0.0
         return pitch
 
-    def compute_or_load(self, wav_file, audio_unique_name):
+    def compute_or_load(self, wav_file, audio_unique_name: str) -> np.ndarray:
         """Compute pitch and return a numpy array of pitch values."""
         pitch_file = self.create_pitch_file_path(audio_unique_name, self.cache_path)
         if not os.path.exists(pitch_file):
-            pitch = self._compute_and_save_pitch(self.ap, wav_file, pitch_file)
+            pitch = self._compute_and_save_pitch(wav_file, pitch_file)
         else:
             pitch = np.load(pitch_file)
         return pitch.astype(np.float32)

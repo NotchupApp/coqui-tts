@@ -8,9 +8,10 @@ import numpy as np
 import torch
 
 from TTS.config import load_config
+from TTS.encoder.models.base_encoder import BaseEncoder
 from TTS.encoder.utils.generic_utils import setup_encoder_model
 from TTS.utils.audio import AudioProcessor
-from TTS.utils.generic_utils import is_pytorch_at_least_2_4
+from TTS.utils.generic_utils import is_pytorch_at_least_2_4, resolve_device
 
 
 def load_file(path: str | os.PathLike[Any]) -> Any:
@@ -39,30 +40,21 @@ def save_file(obj: Any, path: str | os.PathLike[Any]):
 
 class BaseIDManager:
     """Base `ID` Manager class. Every new `ID` manager must inherit this.
-    It defines common `ID` manager specific functions.
+
+    Defines common `ID` manager specific functions.
     """
 
     def __init__(self, id_file_path: str | os.PathLike[Any] = ""):
-        self.name_to_id = {}
+        self.name_to_id: dict[str, int] = {}
 
         if id_file_path:
             self.load_ids_from_file(id_file_path)
-
-    @staticmethod
-    def _load_json(json_file_path: str | os.PathLike[Any]) -> dict[str, Any]:
-        with fsspec.open(str(json_file_path), "r") as f:
-            return json.load(f)
-
-    @staticmethod
-    def _save_json(json_file_path: str | os.PathLike[Any], data: dict[str, Any]) -> None:
-        with fsspec.open(str(json_file_path), "w") as f:
-            json.dump(data, f, indent=4)
 
     def set_ids_from_data(self, items: list[dict[str, Any]], parse_key: str) -> None:
         """Set IDs from data samples.
 
         Args:
-            items (List): Data sampled returned by `load_tts_samples()`.
+            items (List): Data samples returned by `load_tts_samples()`.
         """
         self.name_to_id = self.parse_ids_from_data(items, parse_key=parse_key)
 
@@ -82,25 +74,22 @@ class BaseIDManager:
         """
         save_file(self.name_to_id, file_path)
 
-    def get_random_id(self) -> Any:
-        """Get a random embedding.
-
-        Args:
+    def get_random_id(self) -> int | None:
+        """Get a random ID.
 
         Returns:
-            np.ndarray: embedding.
+            Integer ID or None if there are no IDs.
         """
         if self.name_to_id:
             return self.name_to_id[random.choices(list(self.name_to_id.keys()))[0]]
-
         return None
 
     @staticmethod
     def parse_ids_from_data(items: list[dict[str, Any]], parse_key: str) -> dict[str, int]:
-        """Parse IDs from data samples retured by `load_tts_samples()`.
+        """Parse IDs from data samples returned by `load_tts_samples()`.
 
         Args:
-            items (list): Data sampled returned by `load_tts_samples()`.
+            items (list): Data samples returned by `load_tts_samples()`.
             parse_key (str): The key to being used to parse the data.
         Returns:
             Tuple[Dict]: speaker IDs.
@@ -133,20 +122,22 @@ class EmbeddingManager(BaseIDManager):
 
     def __init__(
         self,
-        embedding_file_path: str | os.PathLike[Any] | list[str | os.PathLike[Any]] = "",
+        embedding_file_path: str | os.PathLike[Any] | list[str | os.PathLike[Any]] | None = None,
         id_file_path: str | os.PathLike[Any] = "",
         encoder_model_path: str | os.PathLike[Any] = "",
         encoder_config_path: str | os.PathLike[Any] = "",
         use_cuda: bool = False,
+        *,
+        device: str | torch.device = "cpu",
     ):
         super().__init__(id_file_path=id_file_path)
+        device = resolve_device(device, use_cuda=use_cuda)
 
         self.embeddings = {}
         self.embeddings_by_names = {}
         self.clip_ids = []
-        self.encoder = None
-        self.encoder_ap = None
-        self.use_cuda = use_cuda
+        self.encoder: BaseEncoder | None = None
+        self.encoder_ap: AudioProcessor | None = None
 
         if embedding_file_path:
             if isinstance(embedding_file_path, list):
@@ -155,7 +146,7 @@ class EmbeddingManager(BaseIDManager):
                 self.load_embeddings_from_file(embedding_file_path)
 
         if encoder_model_path and encoder_config_path:
-            self.init_encoder(encoder_model_path, encoder_config_path, use_cuda)
+            self.init_encoder(encoder_model_path, encoder_config_path, device=device)
 
     @property
     def num_embeddings(self) -> int:
@@ -171,7 +162,7 @@ class EmbeddingManager(BaseIDManager):
     def embedding_dim(self) -> int:
         """Dimensionality of embeddings. If embeddings are not loaded, returns zero."""
         if self.embeddings:
-            return len(self.embeddings[list(self.embeddings.keys())[0]]["embedding"])
+            return len(self.embeddings[next(iter(self.embeddings))]["embedding"])
         return 0
 
     @property
@@ -199,11 +190,11 @@ class EmbeddingManager(BaseIDManager):
         embeddings = load_file(file_path)
         speakers = sorted({x["name"] for x in embeddings.values()})
         name_to_id = {name: i for i, name in enumerate(speakers)}
-        clip_ids = list(set(clip_name for clip_name in embeddings.keys()))
+        clip_ids = list(set(embeddings.keys()))
         # cache embeddings_by_names for fast inference using a bigger speakers.json
         embeddings_by_names = {}
         for x in embeddings.values():
-            if x["name"] not in embeddings_by_names.keys():
+            if x["name"] not in embeddings_by_names:
                 embeddings_by_names[x["name"]] = [x["embedding"]]
             else:
                 embeddings_by_names[x["name"]].append(x["embedding"])
@@ -274,7 +265,7 @@ class EmbeddingManager(BaseIDManager):
         """
         embeddings_by_names = {}
         for x in self.embeddings.values():
-            if x["name"] not in embeddings_by_names.keys():
+            if x["name"] not in embeddings_by_names:
                 embeddings_by_names[x["name"]] = [x["embedding"]]
             else:
                 embeddings_by_names[x["name"]].append(x["embedding"])
@@ -319,25 +310,42 @@ class EmbeddingManager(BaseIDManager):
         return sorted(self.embeddings.keys())
 
     def init_encoder(
-        self, model_path: str | os.PathLike[Any], config_path: str | os.PathLike[Any], use_cuda: bool = False
+        self,
+        model_path: str | os.PathLike[Any],
+        config_path: str | os.PathLike[Any],
+        use_cuda: bool = False,
+        *,
+        device: str | torch.device = "cpu",
     ) -> None:
         """Initialize a speaker encoder model.
 
         Args:
             model_path (str): Model file path.
             config_path (str): Model config file path.
-            use_cuda (bool, optional): Use CUDA. Defaults to False.
+            use_cuda (bool, optional): DEPRECATED, use `device="cuda"` instead.
+            device: Device to load the encoder on. It can also be moved later
+                with ``manager.encoder.to(device)``.
         """
-        self.use_cuda = use_cuda
+        device = resolve_device(device, use_cuda=use_cuda)
         self.encoder_config = load_config(config_path)
         self.encoder = setup_encoder_model(self.encoder_config)
         self.encoder_criterion = self.encoder.load_checkpoint(
-            self.encoder_config, str(model_path), eval=True, use_cuda=use_cuda, cache=True
+            self.encoder_config, str(model_path), eval=True, cache=True
         )
-        self.encoder_ap = AudioProcessor(**self.encoder_config.audio)
+        self.encoder.to(device)
+        if self.encoder_criterion is not None:
+            self.encoder_criterion.to(device)
+        self.encoder_ap = AudioProcessor(self.encoder_config.audio)
+
+    @property
+    def encoder_device(self) -> torch.device:
+        """Device of the encoder, which may have been moved after initialization."""
+        return next(self.encoder.parameters()).device
 
     @torch.inference_mode()
-    def compute_embedding_from_clip(self, wav_file: str | os.PathLike[Any] | list[str | os.PathLike[Any]]) -> list:
+    def compute_embedding_from_clip(
+        self, wav_file: str | os.PathLike[Any] | list[str | os.PathLike[Any]]
+    ) -> list[float]:
         """Compute a embedding from a given audio file.
 
         Args:
@@ -347,7 +355,10 @@ class EmbeddingManager(BaseIDManager):
             list: Computed embedding.
         """
 
-        def _compute(wav_file: str | os.PathLike[Any]):
+        def _compute(wav_file: str | os.PathLike[Any]) -> torch.Tensor:
+            if self.encoder_ap is None or self.encoder is None:
+                msg = "You must first initialize the encoder with init_encoder()"
+                raise RuntimeError(msg)
             waveform = self.encoder_ap.load_wav(wav_file, sr=self.encoder_ap.sample_rate)
             if not self.encoder_config.model_params.get("use_torch_spec", False):
                 m_input = self.encoder_ap.melspectrogram(waveform)
@@ -355,26 +366,18 @@ class EmbeddingManager(BaseIDManager):
             else:
                 m_input = torch.from_numpy(waveform)
 
-            if self.use_cuda:
-                m_input = m_input.cuda()
-            m_input = m_input.unsqueeze(0)
+            m_input = m_input.to(self.encoder_device).unsqueeze(0)
             embedding = self.encoder.compute_embedding(m_input)
             return embedding
 
         if isinstance(wav_file, list):
             # compute the mean embedding
-            embeddings = None
-            for wf in wav_file:
-                embedding = _compute(wf)
-                if embeddings is None:
-                    embeddings = embedding
-                else:
-                    embeddings += embedding
-            return (embeddings / len(wav_file))[0].tolist()
+            embeddings = torch.stack([_compute(wf) for wf in wav_file])
+            return embeddings.mean(dim=0)[0].tolist()
         embedding = _compute(wav_file)
         return embedding[0].tolist()
 
-    def compute_embeddings(self, feats: torch.Tensor | np.ndarray) -> list:
+    def compute_embeddings(self, feats: torch.Tensor | np.ndarray) -> torch.Tensor:
         """Compute embedding from features.
 
         Args:
@@ -387,6 +390,8 @@ class EmbeddingManager(BaseIDManager):
             feats = torch.from_numpy(feats)
         if feats.ndim == 2:
             feats = feats.unsqueeze(0)
-        if self.use_cuda:
-            feats = feats.cuda()
+        if self.encoder is None:
+            msg = "You must first initialize the encoder with init_encoder()"
+            raise RuntimeError(msg)
+        feats = feats.to(self.encoder_device)
         return self.encoder.compute_embedding(feats)

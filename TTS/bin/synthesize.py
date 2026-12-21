@@ -7,10 +7,11 @@ import contextlib
 import importlib.metadata
 import logging
 import sys
+import warnings
 from argparse import RawTextHelpFormatter
 
-# pylint: disable=redefined-outer-name, unused-argument
 from TTS.utils.generic_utils import ConsoleFormatter, setup_logger
+from TTS.utils.sentence_splitters import SENTENCE_SPLITTERS
 
 logger = logging.getLogger(__name__)
 
@@ -103,19 +104,29 @@ You can either use your trained model or choose a model from the provided list.
       --vocoder_config_path path/to/vocoder_config.json
   ```
 
+- Choose a sentence splitter backend:
+
+  ```sh
+  tts --text "Text for TTS" \\
+      --sentence_splitter pysbd \\
+      --out_path output/path/speech.wav
+  ```
+
+  Supported values are `yasbd` (default), [`pysbd`](https://github.com/nipunsadvilkar/pySBD), [`sentencex`](https://github.com/wikimedia/sentencex), and [`spacy`](https://github.com/explosion/spaCy).
+
 #### Multi-speaker models
 
 - List the available speakers and choose a `<speaker_id>` among them:
 
   ```sh
-  tts --model_name "<language>/<dataset>/<model_name>"  --list_speaker_idxs
+  tts --model_name "<model_type>/<language>/<dataset>/<model_name>" --list_speaker_idxs
   ```
 
 - Run the multi-speaker TTS model with the target speaker ID:
 
   ```sh
   tts --text "Text for TTS." --out_path output/path/speech.wav \\
-      --model_name "<language>/<dataset>/<model_name>"  --speaker_idx <speaker_id>
+      --model_name "<model_type>/<language>/<dataset>/<model_name>" --speaker_idx <speaker_id>
   ```
 
 - Run your own multi-speaker TTS model:
@@ -129,7 +140,7 @@ You can either use your trained model or choose a model from the provided list.
 #### Voice conversion models
 
 ```sh
-tts --out_path output/path/speech.wav --model_name "<language>/<dataset>/<model_name>" \\
+tts --out_path output/path/speech.wav --model_name "<model_type>/<language>/<dataset>/<model_name>" \\
     --source_wav <path/to/speaker/wav> --target_wav <path/to/reference/wav>
 ```
 """
@@ -169,13 +180,13 @@ def parse_args(arg_list: list[str] | None) -> argparse.Namespace:
         "--model_name",
         type=str,
         default="tts_models/en/ljspeech/tacotron2-DDC",
-        help="Name of one of the pre-trained TTS models in format <language>/<dataset>/<model_name>",
+        help="Name of one of the pre-trained TTS models in format <model_type>/<language>/<dataset>/<model_name>",
     )
     parser.add_argument(
         "--vocoder_name",
         type=str,
         default=None,
-        help="Name of one of the pre-trained  vocoder models in format <language>/<dataset>/<model_name>",
+        help="Name of one of the pre-trained vocoder models in format <model_type>/<language>/<dataset>/<model_name>",
     )
 
     # Args for running custom models
@@ -192,7 +203,14 @@ def parse_args(arg_list: list[str] | None) -> argparse.Namespace:
         default="tts_output.wav",
         help="Output wav file path.",
     )
-    parser.add_argument("--use_cuda", action="store_true", help="Run model on CUDA.")
+    parser.add_argument(
+        "--sentence_splitter",
+        type=str,
+        choices=list(SENTENCE_SPLITTERS),
+        default="yasbd",
+        help="Sentence splitter backend.",
+    )
+    parser.add_argument("--use_cuda", action="store_true", help="DEPRECATED, use `--device cuda`.")
     parser.add_argument("--device", type=str, help="Device to run model on.", default="cpu")
     parser.add_argument(
         "--vocoder_path",
@@ -216,7 +234,6 @@ def parse_args(arg_list: list[str] | None) -> argparse.Namespace:
 
     # args for multi-speaker synthesis
     parser.add_argument("--speakers_file_path", type=str, help="JSON file for multi-speaker model.", default=None)
-    parser.add_argument("--language_ids_file_path", type=str, help="JSON file for multi-lingual model.", default=None)
     parser.add_argument(
         "--speaker_idx",
         type=str,
@@ -251,18 +268,6 @@ def parse_args(arg_list: list[str] | None) -> argparse.Namespace:
         action="store_true",
     )
     # aux args
-    parser.add_argument(
-        "--reference_wav",
-        type=str,
-        help="Reference wav file to convert in the voice of the speaker_idx or speaker_wav",
-        default=None,
-    )
-    parser.add_argument(
-        "--reference_speaker_idx",
-        type=str,
-        help="speaker ID of the reference_wav speaker (If not provided the embedding will be computed using the Speaker Encoder).",
-        default=None,
-    )
     parser.add_argument(
         "--progress_bar",
         action=argparse.BooleanOptionalAction,
@@ -305,7 +310,6 @@ def parse_args(arg_list: list[str] | None) -> argparse.Namespace:
         args.list_models,
         args.list_speaker_idxs,
         args.list_language_idxs,
-        args.reference_wav,
         args.model_info_by_idx,
         args.model_info_by_name,
         args.source_wav,
@@ -327,23 +331,20 @@ def main(arg_list: list[str] | None = None) -> None:
 
     with contextlib.redirect_stdout(None if args.pipe_out else sys.stdout):
         # Late-import to make things load faster
-        from TTS.api import TTS
         from TTS.utils.manage import ModelManager
 
         # load model manager
-        manager = ModelManager(models_file=TTS.get_models_file_path(), progress_bar=args.progress_bar)
+        manager = ModelManager(progress_bar=args.progress_bar)
 
         tts_path = None
         tts_config_path = None
         speakers_file_path = None
-        language_ids_file_path = None
         vocoder_path = None
         vocoder_config_path = None
         encoder_path = None
         encoder_config_path = None
         vc_path = None
         vc_config_path = None
-        model_dir = None
 
         # 0) Print version number
         if args.version:
@@ -367,8 +368,11 @@ def main(arg_list: list[str] | None = None) -> None:
             sys.exit(0)
 
         # 3) Load a model for further info or TTS/VC
+        from TTS.api import TTS
+
         device = args.device
         if args.use_cuda:
+            warnings.warn("`--use_cuda` is deprecated, use `--device cuda` instead.", DeprecationWarning, stacklevel=2)
             device = "cuda"
         # A local model will take precedence if specified via modeL_path
         model_name = args.model_name if args.model_path is None else None
@@ -382,8 +386,8 @@ def main(arg_list: list[str] | None = None) -> None:
             encoder_path=args.encoder_path,
             encoder_config_path=args.encoder_config_path,
             speakers_file_path=args.speakers_file_path,
-            language_ids_file_path=args.language_ids_file_path,
             progress_bar=args.progress_bar,
+            sentence_splitter=args.sentence_splitter,
         ).to(device)
 
         # query speaker ids of a multi-speaker model.
@@ -420,10 +424,8 @@ def main(arg_list: list[str] | None = None) -> None:
                 speaker_wav=args.speaker_wav,
                 pipe_out=pipe_out,
                 file_path=args.out_path,
-                reference_wav=args.reference_wav,
                 style_wav=args.capacitron_style_wav,
                 style_text=args.capacitron_style_text,
-                reference_speaker_name=args.reference_speaker_idx,
                 voice_dir=args.voice_dir,
             )
             logger.info("Saved TTS output to %s", args.out_path)

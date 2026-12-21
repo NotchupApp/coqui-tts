@@ -1,13 +1,13 @@
 from collections.abc import Callable
 
 import torch
-import torch.nn as nn  # pylint: disable=consider-using-from-import
+import torch.nn as nn
 
 from TTS.tts.layers.delightful_tts.variance_predictor import VariancePredictor
 from TTS.tts.utils.helpers import average_over_durations
 
 
-class EnergyAdaptor(nn.Module):  # pylint: disable=abstract-method
+class EnergyAdaptor(nn.Module):
     """Variance Adaptor with an added 1D conv layer. Used to
     get energy embeddings.
 
@@ -58,7 +58,7 @@ class EnergyAdaptor(nn.Module):  # pylint: disable=abstract-method
         )
 
     def get_energy_embedding_train(
-        self, x: torch.Tensor, target: torch.Tensor, dr: torch.IntTensor, mask: torch.Tensor
+        self, x: torch.Tensor, target: torch.Tensor, dr: torch.Tensor, mask: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Shapes:

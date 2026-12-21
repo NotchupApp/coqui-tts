@@ -1,12 +1,18 @@
 import os
 from dataclasses import dataclass, field
 
+from coqpit import Coqpit
 from trainer.io import get_user_data_dir
 
 from TTS.tts.configs.shared_configs import BaseTTSConfig
 from TTS.tts.layers.bark.model import GPTConfig
 from TTS.tts.layers.bark.model_fine import FineGPTConfig
-from TTS.tts.models.bark import BarkAudioConfig
+
+
+@dataclass
+class BarkAudioConfig(Coqpit):
+    sample_rate: int = 24000
+    output_sample_rate: int = 24000
 
 
 @dataclass
@@ -38,9 +44,9 @@ class BarkConfig(BaseTTSConfig):
         COARSE_SEMANTIC_PAD_TOKEN (int): coarse semantic pad token. Defaults to 12_048.
         COARSE_INFER_TOKEN (int): coarse infer token. Defaults to 12_050.
         REMOTE_BASE_URL ([type]): remote base url. Defaults to "https://huggingface.co/erogol/bark/tree".
-        REMOTE_MODEL_PATHS (Dict): remote model paths. Defaults to None.
-        LOCAL_MODEL_PATHS (Dict): local model paths. Defaults to None.
-        SMALL_REMOTE_MODEL_PATHS (Dict): small remote model paths. Defaults to None.
+        REMOTE_MODEL_PATHS (Dict): remote model paths. Set automatically.
+        LOCAL_MODEL_PATHS (Dict): local model paths. Set automatically.
+        SMALL_REMOTE_MODEL_PATHS (Dict): small remote model paths. Set automatically.
         CACHE_DIR (str): local cache directory. Defaults to get_user_data_dir().
         DEF_SPEAKER_DIR (str): default speaker directory to stoke speaker values for voice cloning. Defaults to get_user_data_dir().
     """
@@ -70,9 +76,10 @@ class BarkConfig(BaseTTSConfig):
     COARSE_INFER_TOKEN: int = 12_050
 
     REMOTE_BASE_URL = "https://huggingface.co/erogol/bark/tree/main/"
-    REMOTE_MODEL_PATHS: dict = None
-    LOCAL_MODEL_PATHS: dict = None
-    SMALL_REMOTE_MODEL_PATHS: dict = None
+    # set in __post_init__()
+    REMOTE_MODEL_PATHS: dict[str, dict[str, str]] = field(default_factory=dict)
+    LOCAL_MODEL_PATHS: dict[str, str] = field(default_factory=dict)
+    SMALL_REMOTE_MODEL_PATHS: dict[str, dict[str, str]] = field(default_factory=dict)
     CACHE_DIR: str = str(get_user_data_dir("tts/suno/bark_v0"))
     DEF_SPEAKER_DIR: str = str(get_user_data_dir("tts/bark_v0/speakers"))
 
@@ -102,4 +109,4 @@ class BarkConfig(BaseTTSConfig):
             "coarse": {"path": os.path.join(self.REMOTE_BASE_URL, "coarse.pt")},
             "fine": {"path": os.path.join(self.REMOTE_BASE_URL, "fine.pt")},
         }
-        self.sample_rate = self.SAMPLE_RATE  # pylint: disable=attribute-defined-outside-init
+        self.sample_rate = self.SAMPLE_RATE

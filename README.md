@@ -117,13 +117,29 @@ You can also help us implement more models.
 <!-- start installation -->
 ## Installation
 
-🐸TTS is tested on Ubuntu 24.04 with **python >= 3.10, < 3.14**, but should also
-work on Mac and Windows.
+> [!NOTE]
+> From `coqui-tts` 0.27.4, PyTorch is not included by default and you need to install it yourself.
+
+🐸TTS is tested on Ubuntu 24.04 with **python >= 3.11** and PyTorch
+2.2+, but should also work on Mac and Windows.
+
+It is strongly recommended to use [uv](https://docs.astral.sh/uv/) to install
+everything into a virtual environment (otherwise leave out `uv` from the
+commands below).
+
+First install PyTorch, `torchaudio`, and (only for PyTorch 2.9+) `torchcodec`
+with their [official instructions](https://pytorch.org/get-started/locally/),
+choosing the CPU/CUDA/ROCm version as necessary. Or let uv automatically select
+the right version for your system:
+
+```bash
+uv pip install torch torchaudio torchcodec --torch-backend=auto
+```
 
 If you are only interested in [synthesizing speech](https://coqui-tts.readthedocs.io/en/latest/inference.html) with the pretrained 🐸TTS models, installing from PyPI is the easiest option.
 
 ```bash
-pip install coqui-tts
+uv pip install coqui-tts
 ```
 
 If you plan to code or train models, clone 🐸TTS and install it locally.
@@ -131,7 +147,7 @@ If you plan to code or train models, clone 🐸TTS and install it locally.
 ```bash
 git clone https://github.com/idiap/coqui-ai-TTS
 cd coqui-ai-TTS
-pip install -e .
+uv pip install -e .
 ```
 
 ### Optional dependencies
@@ -143,6 +159,7 @@ The following extras allow the installation of optional dependencies:
 | `all` | All optional dependencies |
 | `notebooks` | Dependencies only used in notebooks |
 | `server` | Dependencies to run the TTS server |
+| `onnx` | ONNX export and inference (currently only for VITS) |
 | `bn` | Bangla G2P |
 | `ja` | Japanese G2P |
 | `ko` | Korean G2P |
@@ -152,9 +169,23 @@ The following extras allow the installation of optional dependencies:
 You can install extras with one of the following commands:
 
 ```bash
-pip install coqui-tts[server,ja]
-pip install -e .[server,ja]
+uv pip install coqui-tts[server,ja]
+uv pip install -e .[server,ja]
 ```
+
+### Pytorch extras
+
+There are also the following convenience extras to automatically install the
+PyTorch dependencies. Note that the CPU/CUDA selection only works with uv and
+when installing Coqui from source. With other package managers or when installing
+`coqui-tts` from PyPI, the PyTorch dependencies will be installed from PyPI.
+
+| Name | Description |
+|------|-------------|
+| `cpu` | Install `torch`, `torchaudio` (CPU) |
+| `cuda` | Install `torch`, `torchaudio` (CUDA) |
+| `codec` | Install `torchcodec` (CPU), needed with PyTorch>=2.9 |
+| `codec-cuda` | Install `torchcodec` (CUDA), needed with PyTorch>=2.9 |
 
 ### Platforms
 
@@ -173,8 +204,8 @@ Simply run the following command and you will be able to run TTS:
 
 ```bash
 docker run --rm -it -p 5002:5002 --entrypoint /bin/bash ghcr.io/idiap/coqui-tts-cpu
-python3 TTS/server/server.py --list_models #To get the list of available models
-python3 TTS/server/server.py --model_name tts_models/en/vctk/vits # To start a server
+tts-server --list_models  # To get the list of available models
+tts-server --model_name tts_models/en/vctk/vits  # To start a server
 ```
 
 You can then enjoy the TTS server [here](http://localhost:5002/). More details,
@@ -210,23 +241,60 @@ print(tts.speakers)
 
 # TTS with list of amplitude values as output, clone the voice from `speaker_wav`
 wav = tts.tts(
-  text="Hello world!",
-  speaker_wav="my/cloning/audio.wav",
-  language="en"
+    text="Hello world!",
+    speaker_wav="my/cloning/audio.wav",
+    language="en",
 )
 
 # TTS to a file, use a preset speaker
 tts.tts_to_file(
-  text="Hello world!",
-  speaker="Craig Gutsy",
-  language="en",
-  file_path="output.wav"
+    text="Hello world!",
+    speaker="Craig Gutsy",
+    language="en",
+    file_path="output.wav",
 )
 ```
 
 From version 0.27.0 you can [cache cloned
 voices](https://coqui-tts.readthedocs.io/en/latest/cloning.html) with a custom
 `speaker` ID, so you only need to pass audio files in `speaker_wav` once.
+
+> [!NOTE]
+> For more control or additional outputs, e.g. timestamps, use the lower-level
+> [Synthesizer API](https://coqui-tts.readthedocs.io/en/latest/main_classes/synthesizer.html).
+
+#### Sentence splitting
+
+By default, 🐸TTS splits input text into sentences with [`yasbd`](https://github.com/speedyk-005/yasbd-lib) before
+synthesizing each sentence separately. Select another backend with the
+`sentence_splitter` argument:
+
+```python
+tts = TTS("tts_models/en/ljspeech/vits", sentence_splitter="pysbd")
+tts = TTS("tts_models/en/ljspeech/vits", sentence_splitter="sentencex")
+```
+
+[`pysbd`](https://github.com/nipunsadvilkar/pySBD), [`sentencex`](https://github.com/wikimedia/sentencex) and
+[`spacy`](https://github.com/explosion/spaCy) are optional dependencies. Install them, e.g. with
+`pip install pysbd`, before selecting them. For Japanese, `spacy` requires `pip install spacy[ja]`.
+
+You can also pass a `BaseSentenceSplitter` subclass. It is instantiated once
+per model language with that language code, and its `segment(text)` method
+returns the sentences to synthesize. The language code is available as
+`self.language`:
+
+```python
+from TTS.utils.sentence_splitters import BaseSentenceSplitter
+
+
+class MySplitter(BaseSentenceSplitter):
+    def segment(self, text: str) -> list[str]:
+        # Use `self.language` for language-specific segmentation rules.
+        return [text]  # replace with your segmentation logic
+
+
+tts = TTS("tts_models/en/ljspeech/vits", sentence_splitter=MySplitter)
+```
 
 #### Single speaker model
 
@@ -245,9 +313,9 @@ Converting the voice in `source_wav` to the voice of `target_wav`:
 ```python
 tts = TTS("voice_conversion_models/multilingual/vctk/freevc24").to("cuda")
 tts.voice_conversion_to_file(
-  source_wav="my/source.wav",
-  target_wav="my/target.wav",
-  file_path="output.wav"
+    source_wav="my/source.wav",
+    target_wav="my/target.wav",
+    file_path="output.wav",
 )
 ```
 
@@ -265,12 +333,11 @@ This way, you can clone voices by using any model in 🐸TTS. The FreeVC model i
 used for voice conversion after synthesizing speech.
 
 ```python
-
 tts = TTS("tts_models/de/thorsten/tacotron2-DDC")
 tts.tts_with_vc_to_file(
     "Wie sage ich auf Italienisch, dass ich dich liebe?",
     speaker_wav="target/speaker.wav",
-    file_path="output.wav"
+    file_path="output.wav",
 )
 ```
 
@@ -284,7 +351,7 @@ and learn about the Fairseq models [here](https://github.com/facebookresearch/fa
 api = TTS("tts_models/deu/fairseq/vits")
 api.tts_to_file(
     "Wie sage ich auf Italienisch, dass ich dich liebe?",
-    file_path="output.wav"
+    file_path="output.wav",
 )
 ```
 
@@ -383,19 +450,29 @@ You can either use your trained model or choose a model from the provided list.
       --vocoder_config_path path/to/vocoder_config.json
   ```
 
+- Choose a sentence splitter backend:
+
+  ```sh
+  tts --text "Text for TTS" \
+      --sentence_splitter pysbd \
+      --out_path output/path/speech.wav
+  ```
+
+  Supported values are `yasbd` (default), [`pysbd`](https://github.com/nipunsadvilkar/pySBD), [`sentencex`](https://github.com/wikimedia/sentencex), and [`spacy`](https://github.com/explosion/spaCy).
+
 #### Multi-speaker models
 
 - List the available speakers and choose a `<speaker_id>` among them:
 
   ```sh
-  tts --model_name "<language>/<dataset>/<model_name>"  --list_speaker_idxs
+  tts --model_name "<model_type>/<language>/<dataset>/<model_name>" --list_speaker_idxs
   ```
 
 - Run the multi-speaker TTS model with the target speaker ID:
 
   ```sh
   tts --text "Text for TTS." --out_path output/path/speech.wav \
-      --model_name "<language>/<dataset>/<model_name>"  --speaker_idx <speaker_id>
+      --model_name "<model_type>/<language>/<dataset>/<model_name>" --speaker_idx <speaker_id>
   ```
 
 - Run your own multi-speaker TTS model:
@@ -409,7 +486,7 @@ You can either use your trained model or choose a model from the provided list.
 #### Voice conversion models
 
 ```sh
-tts --out_path output/path/speech.wav --model_name "<language>/<dataset>/<model_name>" \
+tts --out_path output/path/speech.wav --model_name "<model_type>/<language>/<dataset>/<model_name>" \
     --source_wav <path/to/speaker/wav> --target_wav <path/to/reference/wav>
 ```
 

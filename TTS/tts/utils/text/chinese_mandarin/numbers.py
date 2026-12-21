@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 # Licensed under WTFPL or the Unlicense or CC0.
 # This uses Python 3, but it's easy to port to Python 2 by changing
 # strings to u'xx'.
@@ -67,7 +65,7 @@ def _num2chinese(num: str, big=False, simp=True, o=False, twoalt=False) -> str:
                 intresult.append(c_basic[0])
                 continue
             if nu > 0 and int(unit) == 2:  # 0002
-                intresult.append(c_twoalt + c_unit2[nu - 1])
+                intresult.append(c_basic[0] + c_twoalt + c_unit2[nu - 1])
                 continue
             ulist = []
             unit = unit.zfill(4)
@@ -91,12 +89,11 @@ def _num2chinese(num: str, big=False, simp=True, o=False, twoalt=False) -> str:
                 intresult.append(ustr)
             else:
                 intresult.append(ustr + c_unit2[nu - 1])
-        result.append(revuniq(intresult).strip(c_basic[0]))
+        result.append(re.sub(c_basic[0] + "+", c_basic[0], revuniq(intresult)).strip(c_basic[0]))
     else:
         result.append(c_basic[0])
     if remainder:
-        result.append(c_symbol[2])
-        result.append("".join(c_basic[int(ch)] for ch in remainder))
+        result.extend((c_symbol[2], "".join(c_basic[int(ch)] for ch in remainder)))
     return "".join(result)
 
 

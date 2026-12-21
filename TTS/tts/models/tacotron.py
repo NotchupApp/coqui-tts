@@ -1,140 +1,135 @@
+from typing import Any
+
 import torch
+from coqpit import Coqpit
 from torch import nn
-from trainer.trainer_utils import get_optimizer, get_scheduler
 
 from TTS.tts.layers.tacotron.capacitron_layers import CapacitronVAE
 from TTS.tts.layers.tacotron.gst_layers import GST
 from TTS.tts.layers.tacotron.tacotron import Decoder, Encoder, PostCBHG
 from TTS.tts.models.base_tacotron import BaseTacotron
 from TTS.tts.utils.measures import alignment_diagonal_score
-from TTS.tts.utils.speakers import SpeakerManager
-from TTS.tts.utils.text.tokenizer import TTSTokenizer
-from TTS.tts.utils.visual import plot_alignment, plot_spectrogram
-from TTS.utils.capacitron_optimizer import CapacitronOptimizer
 
 
-class Tacotron(BaseTacotron):
+class Tacotron(BaseTacotron[Decoder]):
     """Tacotron as in https://arxiv.org/abs/1703.10135
     It's an autoregressive encoder-attention-decoder-postnet architecture.
     Check `TacotronConfig` for the arguments.
 
     Args:
         config (TacotronConfig): Configuration for the Tacotron model.
-        speaker_manager (SpeakerManager): Speaker manager to handle multi-speaker settings. Only use if the model is
-            a multi-speaker model. Defaults to None.
     """
 
     def __init__(
         self,
-        config: "TacotronConfig",
-        ap: "AudioProcessor" = None,
-        tokenizer: "TTSTokenizer" = None,
-        speaker_manager: SpeakerManager = None,
+        config: Coqpit,
+        ap: None = None,
+        tokenizer: None = None,
+        speaker_manager: None = None,
     ):
         super().__init__(config, ap, tokenizer, speaker_manager)
 
-        # pass all config fields to `self`
-        # for fewer code change
-        for key in config:
-            setattr(self, key, config[key])
+        if self.config.num_chars is None:
+            msg = "`num_chars` must be set in the config, e.g. from the tokenizer."
+            raise ValueError(msg)
+        decoder_in_features = self.config.decoder_in_features
+        decoder_output_dim = self.config.decoder_output_dim
 
         # set speaker embedding channel size for determining `in_channels` for the connected layers.
         # `init_multispeaker` needs to be called once more in training to initialize the speaker embedding layer based
         # on the number of speakers infered from the dataset.
-        if self.use_speaker_embedding or self.use_d_vector_file:
-            self.init_multispeaker(config)
-            self.decoder_in_features += self.embedded_speaker_dim  # add speaker embedding dim
+        if self.config.use_speaker_embedding or self.config.use_d_vector_file:
+            self.init_multispeaker()
+            decoder_in_features += self.embedded_speaker_dim  # add speaker embedding dim
 
-        if self.use_gst:
-            self.decoder_in_features += self.gst.gst_embedding_dim
+        if self.config.use_gst:
+            decoder_in_features += self._gst_config.gst_embedding_dim
 
-        if self.use_capacitron_vae:
-            self.decoder_in_features += self.capacitron_vae.capacitron_VAE_embedding_dim
+        if self.config.use_capacitron_vae:
+            decoder_in_features += self._capacitron_config.capacitron_VAE_embedding_dim
 
         # embedding layer
-        self.embedding = nn.Embedding(self.num_chars, 256, padding_idx=0)
+        self.embedding = nn.Embedding(self.config.num_chars, 256, padding_idx=0)
         self.embedding.weight.data.normal_(0, 0.3)
 
         # base model layers
-        self.encoder = Encoder(self.encoder_in_features)
+        self.encoder = Encoder(self.config.encoder_in_features)
         self.decoder = Decoder(
-            self.decoder_in_features,
-            self.decoder_output_dim,
-            self.r,
-            self.memory_size,
-            self.attention_type,
-            self.windowing,
-            self.attention_norm,
-            self.prenet_type,
-            self.prenet_dropout,
-            self.use_forward_attn,
-            self.transition_agent,
-            self.forward_attn_mask,
-            self.location_attn,
-            self.attention_heads,
-            self.separate_stopnet,
-            self.max_decoder_steps,
+            decoder_in_features,
+            decoder_output_dim,
+            self.config.r,
+            self.config.memory_size,
+            self.config.attention_type,
+            self.config.windowing,
+            self.config.attention_norm,
+            self.config.prenet_type,
+            self.config.prenet_dropout,
+            self.config.use_forward_attn,
+            self.config.transition_agent,
+            self.config.forward_attn_mask,
+            self.config.location_attn,
+            self.config.attention_heads,
+            self.config.separate_stopnet,
+            self.config.max_decoder_steps,
         )
-        self.postnet = PostCBHG(self.decoder_output_dim)
-        self.last_linear = nn.Linear(self.postnet.cbhg.gru_features * 2, self.out_channels)
+        self.postnet = PostCBHG(decoder_output_dim)
+        self.last_linear = nn.Linear(self.postnet.cbhg.gru_features * 2, self.config.out_channels)
 
         # setup prenet dropout
-        self.decoder.prenet.dropout_at_inference = self.prenet_dropout_at_inference
+        self.decoder.prenet.dropout_at_inference = self.config.prenet_dropout_at_inference
 
         # global style token layers
-        if self.gst and self.use_gst:
+        if self.config.gst and self.config.use_gst:
             self.gst_layer = GST(
-                num_mel=self.decoder_output_dim,
-                num_heads=self.gst.gst_num_heads,
-                num_style_tokens=self.gst.gst_num_style_tokens,
-                gst_embedding_dim=self.gst.gst_embedding_dim,
+                num_mel=decoder_output_dim,
+                num_heads=self._gst_config.gst_num_heads,
+                num_style_tokens=self._gst_config.gst_num_style_tokens,
+                gst_embedding_dim=self._gst_config.gst_embedding_dim,
             )
 
         # Capacitron layers
-        if self.capacitron_vae and self.use_capacitron_vae:
+        if self.config.capacitron_vae and self.config.use_capacitron_vae:
             self.capacitron_vae_layer = CapacitronVAE(
-                num_mel=self.decoder_output_dim,
-                encoder_output_dim=self.encoder_in_features,
-                capacitron_VAE_embedding_dim=self.capacitron_vae.capacitron_VAE_embedding_dim,
+                num_mel=decoder_output_dim,
+                encoder_output_dim=self.config.encoder_in_features,
+                capacitron_VAE_embedding_dim=self._capacitron_config.capacitron_VAE_embedding_dim,
                 speaker_embedding_dim=(
                     self.embedded_speaker_dim
-                    if self.use_speaker_embedding and self.capacitron_vae.capacitron_use_speaker_embedding
+                    if self.config.use_speaker_embedding and self._capacitron_config.capacitron_use_speaker_embedding
                     else None
                 ),
                 text_summary_embedding_dim=(
-                    self.capacitron_vae.capacitron_text_summary_embedding_dim
-                    if self.capacitron_vae.capacitron_use_text_summary_embeddings
+                    self._capacitron_config.capacitron_text_summary_embedding_dim
+                    if self._capacitron_config.capacitron_use_text_summary_embeddings
                     else None
                 ),
             )
 
         # backward pass decoder
-        if self.bidirectional_decoder:
+        if self.config.bidirectional_decoder:
             self._init_backward_decoder()
         # setup DDC
-        if self.double_decoder_consistency:
+        if self.config.double_decoder_consistency:
             self.coarse_decoder = Decoder(
-                self.decoder_in_features,
-                self.decoder_output_dim,
-                self.ddc_r,
-                self.memory_size,
-                self.attention_type,
-                self.windowing,
-                self.attention_norm,
-                self.prenet_type,
-                self.prenet_dropout,
-                self.use_forward_attn,
-                self.transition_agent,
-                self.forward_attn_mask,
-                self.location_attn,
-                self.attention_heads,
-                self.separate_stopnet,
-                self.max_decoder_steps,
+                decoder_in_features,
+                decoder_output_dim,
+                self.config.ddc_r,
+                self.config.memory_size,
+                self.config.attention_type,
+                self.config.windowing,
+                self.config.attention_norm,
+                self.config.prenet_type,
+                self.config.prenet_dropout,
+                self.config.use_forward_attn,
+                self.config.transition_agent,
+                self.config.forward_attn_mask,
+                self.config.location_attn,
+                self.config.attention_heads,
+                self.config.separate_stopnet,
+                self.config.max_decoder_steps,
             )
 
-    def forward(  # pylint: disable=dangerous-default-value
-        self, text, text_lengths, mel_specs=None, mel_lengths=None, aux_input={"speaker_ids": None, "d_vectors": None}
-    ):
+    def forward(self, text, text_lengths, mel_specs=None, mel_lengths=None, aux_input: dict[str, Any] | None = None):
         """
         Shapes:
             text: [B, T_in]
@@ -152,28 +147,27 @@ class Tacotron(BaseTacotron):
         # sequence masking
         encoder_outputs = encoder_outputs * input_mask.unsqueeze(2).expand_as(encoder_outputs)
         # global style token
-        if self.gst and self.use_gst:
+        if self.gst_layer is not None:
             # B x gst_dim
             encoder_outputs = self.compute_gst(encoder_outputs, mel_specs)
-        # speaker embedding
-        if self.use_speaker_embedding or self.use_d_vector_file:
-            if not self.use_d_vector_file:
-                # B x 1 x speaker_embed_dim
-                embedded_speakers = self.speaker_embedding(aux_input["speaker_ids"])[:, None]
-            else:
-                # B x 1 x speaker_embed_dim
-                embedded_speakers = torch.unsqueeze(aux_input["d_vectors"], 1)
+        # speaker embedding: B x 1 x speaker_embed_dim
+        embedded_speakers = self._get_speaker_conditioning(
+            aux_input, "speaker_embedding", normalize_d_vector=False, normalize_embedding=False, output_shape="BTC"
+        )
+        if embedded_speakers is not None:
             encoder_outputs = self._concat_speaker_embedding(encoder_outputs, embedded_speakers)
         # Capacitron
-        if self.capacitron_vae and self.use_capacitron_vae:
+        if self.capacitron_vae_layer is not None:
             # B x capacitron_VAE_embedding_dim
             encoder_outputs, *capacitron_vae_outputs = self.compute_capacitron_VAE_embedding(
                 encoder_outputs,
                 reference_mel_info=[mel_specs, mel_lengths],
                 text_info=(
-                    [inputs, text_lengths] if self.capacitron_vae.capacitron_use_text_summary_embeddings else None
+                    [inputs, text_lengths] if self._capacitron_config.capacitron_use_text_summary_embeddings else None
                 ),
-                speaker_embedding=embedded_speakers if self.capacitron_vae.capacitron_use_speaker_embedding else None,
+                speaker_embedding=embedded_speakers
+                if self._capacitron_config.capacitron_use_speaker_embedding
+                else None,
             )
         else:
             capacitron_vae_outputs = None
@@ -193,11 +187,11 @@ class Tacotron(BaseTacotron):
         postnet_outputs = self.last_linear(postnet_outputs)
         # B x T_out x decoder_in_features
         decoder_outputs = decoder_outputs.transpose(1, 2).contiguous()
-        if self.bidirectional_decoder:
+        if self.decoder_backward is not None:
             decoder_outputs_backward, alignments_backward = self._backward_pass(mel_specs, encoder_outputs, input_mask)
             outputs["alignments_backward"] = alignments_backward
             outputs["decoder_outputs_backward"] = decoder_outputs_backward
-        if self.double_decoder_consistency:
+        if self.coarse_decoder is not None:
             decoder_outputs_backward, alignments_backward = self._coarse_decoder_pass(
                 mel_specs, encoder_outputs, alignments, input_mask
             )
@@ -219,20 +213,20 @@ class Tacotron(BaseTacotron):
         aux_input = self._format_aux_input(aux_input)
         inputs = self.embedding(text_input)
         encoder_outputs = self.encoder(inputs)
-        if self.gst and self.use_gst:
+        if self.gst_layer is not None:
             # B x gst_dim
             encoder_outputs = self.compute_gst(encoder_outputs, aux_input["style_mel"], aux_input["d_vectors"])
-        if self.capacitron_vae and self.use_capacitron_vae:
+        if self.capacitron_vae_layer is not None:
             if aux_input["style_text"] is not None:
                 style_text_embedding = self.embedding(aux_input["style_text"])
                 style_text_length = torch.tensor([style_text_embedding.size(1)], dtype=torch.int64).to(
                     encoder_outputs.device
-                )  # pylint: disable=not-callable
+                )
             reference_mel_length = (
                 torch.tensor([aux_input["style_mel"].size(1)], dtype=torch.int64).to(encoder_outputs.device)
                 if aux_input["style_mel"] is not None
                 else None
-            )  # pylint: disable=not-callable
+            )
             # B x capacitron_VAE_embedding_dim
             encoder_outputs, *_ = self.compute_capacitron_VAE_embedding(
                 encoder_outputs,
@@ -241,21 +235,17 @@ class Tacotron(BaseTacotron):
                 ),
                 text_info=[style_text_embedding, style_text_length] if aux_input["style_text"] is not None else None,
                 speaker_embedding=(
-                    aux_input["d_vectors"] if self.capacitron_vae.capacitron_use_speaker_embedding else None
+                    aux_input["d_vectors"] if self._capacitron_config.capacitron_use_speaker_embedding else None
                 ),
             )
         if self.num_speakers > 1:
-            if not self.use_d_vector_file:
-                # B x 1 x speaker_embed_dim
-                embedded_speakers = self.speaker_embedding(aux_input["speaker_ids"])
-                # reshape embedded_speakers
-                if embedded_speakers.ndim == 1:
-                    embedded_speakers = embedded_speakers[None, None, :]
-                elif embedded_speakers.ndim == 2:
-                    embedded_speakers = embedded_speakers[None, :]
-            else:
-                # B x 1 x speaker_embed_dim
-                embedded_speakers = torch.unsqueeze(aux_input["d_vectors"], 1)
+            embedded_speakers = self._get_speaker_conditioning(
+                aux_input,
+                "speaker_embedding",
+                normalize_d_vector=False,
+                normalize_embedding=False,
+                output_shape="BTC",
+            )
             encoder_outputs = self._concat_speaker_embedding(encoder_outputs, embedded_speakers)
         decoder_outputs, alignments, stop_tokens = self.decoder.inference(encoder_outputs)
         postnet_outputs = self.postnet(decoder_outputs)
@@ -269,14 +259,9 @@ class Tacotron(BaseTacotron):
         }
         return outputs
 
-    def before_backward_pass(self, loss_dict, optimizer) -> None:
-        # Extracting custom training specific operations for capacitron
-        # from the trainer
-        if self.use_capacitron_vae:
-            loss_dict["capacitron_vae_beta_loss"].backward()
-            optimizer.first_step()
-
-    def train_step(self, batch: dict, criterion: torch.nn.Module) -> tuple[dict, dict]:
+    def train_step(
+        self, batch: dict[str, Any], criterion: nn.Module, optimizer_idx: int | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Perform a single training step by fetching the right set of samples from the batch.
 
         Args:
@@ -305,7 +290,7 @@ class Tacotron(BaseTacotron):
             alignment_lengths = mel_lengths // self.decoder.r
 
         # compute loss
-        with torch.autocast("cuda", enabled=False):  # use float32 for the criterion
+        with torch.autocast(self.device.type, enabled=False):  # use float32 for the criterion
             loss_dict = criterion(
                 outputs["model_outputs"].float(),
                 outputs["decoder_outputs"].float(),
@@ -314,7 +299,7 @@ class Tacotron(BaseTacotron):
                 outputs["stop_tokens"].float(),
                 stop_targets.float(),
                 stop_target_lengths,
-                outputs["capacitron_vae_outputs"] if self.capacitron_vae else None,
+                outputs["capacitron_vae_outputs"] if self.config.capacitron_vae else None,
                 mel_lengths,
                 None if outputs["decoder_outputs_backward"] is None else outputs["decoder_outputs_backward"].float(),
                 outputs["alignments"].float(),
@@ -328,26 +313,9 @@ class Tacotron(BaseTacotron):
         loss_dict["align_error"] = align_error
         return outputs, loss_dict
 
-    def get_optimizer(self) -> list:
-        if self.use_capacitron_vae:
-            return CapacitronOptimizer(self.config, self.named_parameters())
-        return get_optimizer(self.config.optimizer, self.config.optimizer_params, self.config.lr, self)
+    def _create_logs(self, batch: dict[str, Any], outputs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        from TTS.tts.utils.visual import plot_alignment, plot_spectrogram
 
-    def get_scheduler(self, optimizer: object):
-        opt = optimizer.primary_optimizer if self.use_capacitron_vae else optimizer
-        return get_scheduler(self.config.lr_scheduler, self.config.lr_scheduler_params, opt)
-
-    def before_gradient_clipping(self):
-        if self.use_capacitron_vae:
-            # Capacitron model specific gradient clipping
-            model_params_to_clip = []
-            for name, param in self.named_parameters():
-                if param.requires_grad:
-                    if name != "capacitron_vae_layer.beta":
-                        model_params_to_clip.append(param)
-            torch.nn.utils.clip_grad_norm_(model_params_to_clip, self.capacitron_vae.capacitron_grad_clip)
-
-    def _create_logs(self, batch, outputs):
         postnet_outputs = outputs["model_outputs"]
         decoder_outputs = outputs["decoder_outputs"]
         alignments = outputs["alignments"]
@@ -369,25 +337,9 @@ class Tacotron(BaseTacotron):
             "alignment": plot_alignment(align_img, output_fig=False),
         }
 
-        if self.bidirectional_decoder or self.double_decoder_consistency:
+        if self.decoder_backward is not None or self.coarse_decoder is not None:
             figures["alignment_backward"] = plot_alignment(alignments_backward[0].data.cpu().numpy(), output_fig=False)
 
         # Sample audio
         audio = self.ap.inv_spectrogram(pred_linear_spec.T)
         return figures, {"audio": audio}
-
-    @staticmethod
-    def init_from_config(config: "TacotronConfig", samples: list[list] | list[dict] = None):
-        """Initiate model from config
-
-        Args:
-            config (TacotronConfig): Model config.
-            samples (Union[List[List], List[Dict]]): Training samples to parse speaker ids for training.
-                Defaults to None.
-        """
-        from TTS.utils.audio import AudioProcessor
-
-        ap = AudioProcessor.init_from_config(config)
-        tokenizer, new_config = TTSTokenizer.init_from_config(config)
-        speaker_manager = SpeakerManager.init_from_config(config, samples)
-        return Tacotron(new_config, ap, tokenizer, speaker_manager)

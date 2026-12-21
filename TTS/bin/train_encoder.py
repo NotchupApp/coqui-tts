@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 # TODO: use Trainer
 
 import logging
@@ -12,13 +10,13 @@ from dataclasses import dataclass, field
 import torch
 from torch.utils.data import DataLoader
 from trainer import TrainerArgs, TrainerConfig
-from trainer.generic_utils import count_parameters, get_experiment_folder_path, get_git_branch
+from trainer.generic_utils import count_parameters, get_device, get_experiment_folder_path, get_git_branch, to_device
 from trainer.io import copy_model_files, get_last_checkpoint, save_best_model, save_checkpoint
 from trainer.logging import BaseDashboardLogger, ConsoleLogger, logger_factory
 from trainer.torch import NoamLR
 from trainer.trainer_utils import get_optimizer
 
-from TTS.config import load_config, register_config
+from TTS.config import load_config
 from TTS.encoder.configs.base_encoder_config import BaseEncoderConfig
 from TTS.encoder.dataset import EncoderDataset
 from TTS.encoder.utils.generic_utils import setup_encoder_model
@@ -33,9 +31,9 @@ from TTS.utils.training import check_update
 torch.backends.cudnn.enabled = True
 torch.backends.cudnn.benchmark = True
 torch.manual_seed(54321)
-use_cuda = torch.cuda.is_available()
+device = get_device()
 num_gpus = torch.cuda.device_count()
-print(" > Using CUDA: ", use_cuda)
+print(" > Using device: ", device)
 print(" > Number of GPUs: ", num_gpus)
 
 
@@ -72,17 +70,12 @@ def process_args(
         if not args.best_path:
             args.best_path = best_model
     # init config if not already defined
-    if config is None:
-        if args.config_path:
-            # init from a file
-            config = load_config(args.config_path)
-        else:
-            # init from console args
-            from TTS.config.shared_configs import BaseTrainingConfig  # pylint: disable=import-outside-toplevel
-
-            config_base = BaseTrainingConfig()
-            config_base.parse_known_args(coqpit_overrides)
-            config = register_config(config_base.model)()
+    if config is None and args.config_path:
+        # init from a file
+        config = load_config(args.config_path)
+    else:
+        msg = "You need to specify either --config_path or --continue_path"
+        raise RuntimeError(msg)
     # override values from command-line args
     config.parse_known_args(coqpit_overrides, relaxed_parser=True)
     experiment_path = args.continue_path
@@ -161,7 +154,7 @@ def setup_loader(c: TrainerConfig, ap: AudioProcessor, is_val: bool = False):
 
 def evaluation(c: BaseEncoderConfig, model, criterion, data_loader, global_step, dashboard_logger: BaseDashboardLogger):
     eval_loss = 0
-    for _, data in enumerate(data_loader):
+    for data in data_loader:
         with torch.inference_mode():
             # setup input data
             inputs, labels = data
@@ -174,10 +167,8 @@ def evaluation(c: BaseEncoderConfig, model, criterion, data_loader, global_step,
                 inputs.view(c.eval_num_utter_per_class, c.eval_num_classes_in_batch, -1), 0, 1
             ).reshape(inputs.shape)
 
-            # dispatch data to GPU
-            if use_cuda:
-                inputs = inputs.cuda(non_blocking=True)
-                labels = labels.cuda(non_blocking=True)
+            inputs = to_device(inputs, device)
+            labels = to_device(labels, device)
 
             # forward pass model
             outputs = model(inputs)
@@ -221,7 +212,7 @@ def train(
     for epoch in range(c.epochs):
         tot_loss = 0
         epoch_time = 0
-        for _, data in enumerate(data_loader):
+        for data in data_loader:
             start_time = time.time()
 
             # setup input data
@@ -252,10 +243,8 @@ def train(
 
             optimizer.zero_grad()
 
-            # dispatch data to GPU
-            if use_cuda:
-                inputs = inputs.cuda(non_blocking=True)
-                labels = labels.cuda(non_blocking=True)
+            inputs = to_device(inputs, device)
+            labels = to_device(labels, device)
 
             # forward pass model
             outputs = model(inputs)
@@ -317,13 +306,13 @@ def train(
                     c.output_log_path,
                     current_step=global_step,
                     epoch=epoch,
-                    optimizer=optimizer,
+                    optimizer=[optimizer],
                     criterion=criterion.state_dict(),
                 )
 
             end_time = time.time()
 
-        print("")
+        print()
         print(
             f">>> Epoch:{epoch}  AvgLoss: {tot_loss / len(data_loader):.5f} GradNorm:{grad_norm:.5f}  "
             f"EpochTime:{epoch_time:.2f} AvGLoaderTime:{avg_loader_time:.2f} ",
@@ -348,7 +337,7 @@ def train(
                 c.output_log_path,
                 current_step=global_step,
                 epoch=epoch,
-                optimizer=optimizer,
+                optimizer=[optimizer],
                 criterion=criterion.state_dict(),
             )
             model.train()
@@ -362,19 +351,16 @@ def main(arg_list: list[str] | None = None):
     train_config = TrainArgs()
     parser = train_config.init_argparse(arg_prefix="")
     args, overrides = parser.parse_known_args(arg_list)
-    c, OUT_PATH, AUDIO_PATH, c_logger, dashboard_logger = process_args((args, overrides))
-    # pylint: disable=global-variable-undefined
+    c, OUT_PATH, _AUDIO_PATH, _c_logger, dashboard_logger = process_args((args, overrides))
     global meta_data_train
     global meta_data_eval
     global train_classes
 
-    ap = AudioProcessor(**c.audio)
+    ap = AudioProcessor(c.audio)
     model = setup_encoder_model(c)
 
     optimizer = get_optimizer(c.optimizer, c.optimizer_params, c.lr, model)
-
-    # pylint: disable=redefined-outer-name
-    meta_data_train, meta_data_eval = load_tts_samples(c.datasets, eval_split=True)
+    meta_data_train, meta_data_eval = load_tts_samples(c, eval_split=True)
 
     train_data_loader, train_classes, map_classid_to_classname = setup_loader(c, ap, is_val=False)
     if c.run_eval:
@@ -390,9 +376,7 @@ def main(arg_list: list[str] | None = None):
         copy_model_files(c, OUT_PATH, new_fields={})
 
     if args.restore_path:
-        criterion, args.restore_step = model.load_checkpoint(
-            c, args.restore_path, eval=False, use_cuda=use_cuda, criterion=criterion
-        )
+        criterion, args.restore_step = model.load_checkpoint(c, args.restore_path, eval=False, criterion=criterion)
         print(f" > Model restored from step {args.restore_step}", flush=True)
     else:
         args.restore_step = 0
@@ -405,9 +389,8 @@ def main(arg_list: list[str] | None = None):
     num_params = count_parameters(model)
     print(f"\n > Model has {num_params} parameters", flush=True)
 
-    if use_cuda:
-        model = model.cuda()
-        criterion.cuda()
+    model.to(device)
+    criterion.to(device)
 
     global_step = args.restore_step
     _, global_step = train(
@@ -425,8 +408,8 @@ if __name__ == "__main__":
     #     try:
     #         sys.exit(0)
     #     except SystemExit:
-    #         os._exit(0)  # pylint: disable=protected-access
-    # except Exception:  # pylint: disable=broad-except
+    #         os._exit(0)
+    # except Exception:
     #     remove_experiment_folder(OUT_PATH)
     #     traceback.print_exc()
     #     sys.exit(1)

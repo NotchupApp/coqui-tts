@@ -3,7 +3,7 @@ from torch import nn
 from transformers import GenerationMixin, GPT2PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithCrossAttentions
 
-from TTS.tts.layers.xtts.stream_generator import StreamGenerationConfig
+from TTS.utils.import_utils import is_transformers_greater_or_equal
 
 
 class GPT2InferenceModel(GPT2PreTrainedModel, GenerationMixin):
@@ -17,7 +17,6 @@ class GPT2InferenceModel(GPT2PreTrainedModel, GenerationMixin):
         self.final_norm = norm
         self.lm_head = nn.Sequential(norm, linear)
         self.kv_cache = kv_cache
-        self.generation_config = StreamGenerationConfig.from_model_config(config) if self.can_generate() else None
 
     def store_prefix_emb(self, prefix_emb):
         self.cached_prefix_emb = prefix_emb
@@ -38,14 +37,16 @@ class GPT2InferenceModel(GPT2PreTrainedModel, GenerationMixin):
         output_attentions=None,
         output_hidden_states=None,
         return_dict=None,
+        cache=None,
         **kwargs,
     ):
         assert self.cached_prefix_emb is not None
         assert inputs_embeds is None  # Not supported by this inference model.
         assert labels is None  # Training not supported by this inference model.
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-
-        # assert len(past_key_values) + len(input_ids) == attention_mask.shape[1]
+        # transformers>=5.24 passes the KV cache as `cache` instead of `past_key_values`
+        cache = cache if cache is not None else past_key_values
+        cache_kwarg = "cache" if is_transformers_greater_or_equal("5.24") else "past_key_values"
 
         # Create embedding
         prefix_len = self.cached_prefix_emb.shape[1]
@@ -62,12 +63,11 @@ class GPT2InferenceModel(GPT2PreTrainedModel, GenerationMixin):
             emb = torch.cat([prefix_emb, gen_emb], dim=1)
         else:
             emb = self.embeddings(input_ids)
-            emb = emb + self.pos_embedding.get_fixed_embedding(
-                attention_mask.shape[1] - (prefix_len + 1), attention_mask.device
-            )
+            # Not using attention_mask here because transformers>=5.18 drops it from generate() if it is all ones
+            emb = emb + self.pos_embedding.get_fixed_embedding(cache.get_seq_length() - prefix_len, input_ids.device)
         transformer_outputs = self.transformer(
             inputs_embeds=emb,
-            past_key_values=past_key_values,
+            **{cache_kwarg: cache},
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
             position_ids=position_ids,
@@ -88,7 +88,7 @@ class GPT2InferenceModel(GPT2PreTrainedModel, GenerationMixin):
         return CausalLMOutputWithCrossAttentions(
             loss=None,
             logits=lm_logits,
-            past_key_values=transformer_outputs.past_key_values,
+            **{cache_kwarg: getattr(transformer_outputs, cache_kwarg)},
             hidden_states=transformer_outputs.hidden_states,
             attentions=transformer_outputs.attentions,
             cross_attentions=transformer_outputs.cross_attentions,

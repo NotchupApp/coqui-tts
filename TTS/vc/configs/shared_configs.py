@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
+from typing import Any, Self
 
 from TTS.config import BaseAudioConfig, BaseDatasetConfig, BaseTrainingConfig
+from TTS.config.shared_configs import ModelArgs, length_limits_inf_to_none
 
 
 @dataclass
@@ -23,16 +25,16 @@ class BaseVCConfig(BaseTrainingConfig):
         min_text_len (int):
             Minimum length of input text to be used. All shorter samples will be ignored. Defaults to 0.
 
-        max_text_len (int):
-            Maximum length of input text to be used. All longer samples will be ignored. Defaults to float("inf").
+        max_text_len (int, optional):
+            Maximum length of input text to be used. All longer samples will be ignored. Defaults to None (no limit).
 
         min_audio_len (int):
             Minimum length of input audio to be used. All shorter samples will be ignored. Defaults to 0.
 
-        max_audio_len (int):
+        max_audio_len (int, optional):
             Maximum length of input audio to be used. All longer samples will be ignored. The maximum length in the
             dataset defines the VRAM used in the training. Hence, pay attention to this value if you encounter an
-            OOM error in training. Defaults to float("inf").
+            OOM error in training. Defaults to None (no limit).
 
         compute_f0 (int):
             (Not in use yet).
@@ -92,18 +94,6 @@ class BaseVCConfig(BaseTrainingConfig):
             If between 0.0 and 1.0 represents the proportion of the dataset to include in the evaluation set.
             If > 1, represents the absolute number of evaluation samples. Defaults to 0.01 (1%).
 
-        use_speaker_weighted_sampler (bool):
-            Enable / Disable the batch balancer by speaker. Defaults to ```False```.
-
-        speaker_weighted_sampler_alpha (float):
-            Number that control the influence of the speaker sampler weights. Defaults to ```1.0```.
-
-        use_language_weighted_sampler (bool):
-            Enable / Disable the batch balancer by language. Defaults to ```False```.
-
-        language_weighted_sampler_alpha (float):
-            Number that control the influence of the language sampler weights. Defaults to ```1.0```.
-
         use_length_weighted_sampler (bool):
             Enable / Disable the batch balancer by audio length. If enabled the dataset will be divided
             into 10 buckets considering the min and max audio of the dataset. The sampler weights will be
@@ -114,14 +104,15 @@ class BaseVCConfig(BaseTrainingConfig):
     """
 
     audio: BaseAudioConfig = field(default_factory=BaseAudioConfig)
+    model_args: ModelArgs = field(default_factory=ModelArgs)
     # training params
     batch_group_size: int = 0
     loss_masking: bool = None
     # dataloading
     min_audio_len: int = 1
-    max_audio_len: int = float("inf")
+    max_audio_len: int | None = None
     min_text_len: int = 1
-    max_text_len: int = float("inf")
+    max_text_len: int | None = None
     compute_f0: bool = False
     compute_energy: bool = False
     compute_linear_spec: bool = False
@@ -144,9 +135,8 @@ class BaseVCConfig(BaseTrainingConfig):
     eval_split_max_size: int | None = None
     eval_split_size: float = 0.01
     # weighted samplers
-    use_speaker_weighted_sampler: bool = False
-    speaker_weighted_sampler_alpha: float = 1.0
-    use_language_weighted_sampler: bool = False
-    language_weighted_sampler_alpha: float = 1.0
     use_length_weighted_sampler: bool = False
     length_weighted_sampler_alpha: float = 1.0
+
+    def deserialize(self, data: dict[str, Any]) -> Self:
+        return super().deserialize(length_limits_inf_to_none(data))

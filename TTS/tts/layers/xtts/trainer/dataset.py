@@ -84,7 +84,8 @@ class XTTSDataset(torch.utils.data.Dataset):
         for sample in self.samples:
             try:
                 tseq, _, wav, _, _, _ = self.load_item(sample)
-            except:
+            except Exception:
+                logger.exception("Failed to load eval sample %s", sample["audio_file"])
                 continue
             # Basically, this audio file is nonexistent or too long to be supported by the dataset.
             if (
@@ -202,7 +203,7 @@ class XTTSDataset(torch.utils.data.Dataset):
     def __len__(self):
         if self.is_eval:
             return len(self.samples)
-        return sum([len(v) for v in self.samples.values()])
+        return sum(len(v) for v in self.samples.values())
 
     def collate_fn(self, batch):
         # convert list of dicts to dict of lists

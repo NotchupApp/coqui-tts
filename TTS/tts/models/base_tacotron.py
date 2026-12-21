@@ -1,70 +1,81 @@
 import copy
 import logging
 from abc import abstractmethod
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import torch
 from coqpit import Coqpit
 from torch import nn
 from trainer.io import load_fsspec
+from trainer.trainer_utils import get_optimizer, get_scheduler
 
+from TTS.tts.configs.shared_configs import CapacitronVAEConfig, GSTConfig
+from TTS.tts.configs.tacotron_config import TacotronConfig
 from TTS.tts.layers.losses import TacotronLoss
+from TTS.tts.layers.tacotron.capacitron_layers import CapacitronVAE
+from TTS.tts.layers.tacotron.gst_layers import GST
+from TTS.tts.layers.tacotron.tacotron import Decoder as TacotronDecoder
+from TTS.tts.layers.tacotron.tacotron2 import Decoder as Tacotron2Decoder
 from TTS.tts.models.base_tts import BaseTTS
 from TTS.tts.utils.helpers import sequence_mask
-from TTS.tts.utils.speakers import SpeakerManager
-from TTS.tts.utils.text.tokenizer import TTSTokenizer
-from TTS.utils.generic_utils import format_aux_input
+from TTS.utils.capacitron_optimizer import CapacitronOptimizer
 from TTS.utils.training import gradual_training_scheduler
 
 logger = logging.getLogger(__name__)
 
+DecoderT = TypeVar("DecoderT", TacotronDecoder, Tacotron2Decoder)
 
-class BaseTacotron(BaseTTS):
+
+class BaseTacotron(BaseTTS, Generic[DecoderT]):
     """Base class shared by Tacotron and Tacotron2"""
+
+    config: TacotronConfig
+
+    # set by the subclasses
+    decoder: DecoderT
 
     def __init__(
         self,
-        config: "TacotronConfig",
-        ap: "AudioProcessor",
-        tokenizer: "TTSTokenizer",
-        speaker_manager: SpeakerManager = None,
+        config: Coqpit,
+        ap: None = None,
+        tokenizer: None = None,
+        speaker_manager: None = None,
     ):
         super().__init__(config, ap, tokenizer, speaker_manager)
-
-        # pass all config fields as class attributes
-        for key in config:
-            setattr(self, key, config[key])
-
-        # layers
-        self.embedding = None
-        self.encoder = None
-        self.decoder = None
-        self.postnet = None
 
         # init tensors
         self.embedded_speakers = None
         self.embedded_speakers_projected = None
 
-        # global style token
-        if self.gst and self.use_gst:
-            self.decoder_in_features += self.gst.gst_embedding_dim  # add gst embedding dim
-            self.gst_layer = None
+        # optional layers, set by the subclasses depending on the config
+        self.gst_layer: GST | None = None
+        self.capacitron_vae_layer: CapacitronVAE | None = None
+        self.decoder_backward: DecoderT | None = None
+        self.coarse_decoder: DecoderT | None = None
 
-        # Capacitron
-        if self.capacitron_vae and self.use_capacitron_vae:
-            self.decoder_in_features += self.capacitron_vae.capacitron_VAE_embedding_dim  # add capacitron embedding dim
-            self.capacitron_vae_layer = None
+    @property
+    def _gst_config(self) -> GSTConfig:
+        if self.config.gst is None:
+            msg = "`gst` must be set in the config to use global style tokens."
+            raise ValueError(msg)
+        return self.config.gst
 
-        # additional layers
-        self.decoder_backward = None
-        self.coarse_decoder = None
+    @property
+    def _capacitron_config(self) -> CapacitronVAEConfig:
+        if self.config.capacitron_vae is None:
+            msg = "`capacitron_vae` must be set in the config to use Capacitron."
+            raise ValueError(msg)
+        return self.config.capacitron_vae
 
     @staticmethod
-    def _format_aux_input(aux_input: dict) -> dict:
+    def _format_aux_input(aux_input: dict[str, Any] | None) -> dict[str, Any]:
         """Set missing fields to their default values"""
-        if aux_input:
-            return format_aux_input({"d_vectors": None, "speaker_ids": None}, aux_input)
-        return None
+        if aux_input is None:
+            aux_input = {}
+        for key in ("d_vectors", "speaker_ids"):
+            if key not in aux_input:
+                aux_input[key] = None
+        return aux_input
 
     #############################
     # INIT FUNCTIONS
@@ -76,9 +87,10 @@ class BaseTacotron(BaseTTS):
 
     def _init_coarse_decoder(self):
         """Init the coarse decoder for Double-Decoder Consistency."""
-        self.coarse_decoder = copy.deepcopy(self.decoder)
-        self.coarse_decoder.r_init = self.ddc_r
-        self.coarse_decoder.set_r(self.ddc_r)
+        coarse_decoder = copy.deepcopy(self.decoder)
+        coarse_decoder.r_init = self.config.ddc_r
+        coarse_decoder.set_r(self.config.ddc_r)
+        self.coarse_decoder = coarse_decoder
 
     #############################
     # CORE FUNCTIONS
@@ -112,15 +124,16 @@ class BaseTacotron(BaseTTS):
             style_mel = _compute_style_mel(style_wav)
             style_mel = style_mel.transpose(1, 2)  # [1, time, depth]
 
-        if not isinstance(style_mel, dict):
-            if style_text is not None:
-                style_text = torch.tensor(
-                    self.tokenizer.text_to_ids(style_text, language=language), dtype=torch.long, device=self.device
-                ).unsqueeze(0)
+        if not isinstance(style_mel, dict) and style_text is not None:
+            if language is None and self.language_manager.num_languages == 1:
+                language = self.language_manager.language_names[0]
+            style_text = torch.tensor(
+                self.tokenizer.text_to_ids(style_text, language=language), dtype=torch.long, device=self.device
+            ).unsqueeze(0)
         extra_aux_input = {"style_mel": style_mel, "style_text": style_text}
         return super().synthesize(*args, language=language, extra_aux_input=extra_aux_input, **kwargs)
 
-    def load_checkpoint(self, config, checkpoint_path, eval=False, cache=False):  # pylint: disable=unused-argument, redefined-builtin
+    def load_checkpoint(self, config, checkpoint_path, *, eval: bool = False, cache: bool = False) -> None:
         """Load model checkpoint and set up internals.
 
         Args:
@@ -147,19 +160,18 @@ class BaseTacotron(BaseTTS):
             logger.info("Model's reduction rate `r` is set to: %d", self.decoder.r)
             assert not self.training
 
+    def get_optimizer(self) -> torch.optim.Optimizer:
+        if self.config.use_capacitron_vae:
+            return CapacitronOptimizer(self.config, self.named_parameters())
+        return get_optimizer(self.config.optimizer, self.config.optimizer_params, self.config.lr, self)
+
+    def get_scheduler(self, optimizer: list[torch.optim.Optimizer]) -> torch.optim.lr_scheduler._LRScheduler | None:
+        opt = optimizer[0].primary_optimizer if self.config.use_capacitron_vae else optimizer[0]
+        return get_scheduler(self.config.lr_scheduler, self.config.lr_scheduler_params, opt)
+
     def get_criterion(self) -> nn.Module:
         """Get the model criterion used in training."""
         return TacotronLoss(self.config)
-
-    @staticmethod
-    def init_from_config(config: Coqpit):
-        """Initialize model from config."""
-        from TTS.utils.audio import AudioProcessor
-
-        ap = AudioProcessor.init_from_config(config)
-        tokenizer = TTSTokenizer.init_from_config(config)
-        speaker_manager = SpeakerManager.init_from_config(config)
-        return BaseTacotron(config, ap, tokenizer, speaker_manager)
 
     #############################
     # COMMON COMPUTE FUNCTIONS
@@ -179,6 +191,9 @@ class BaseTacotron(BaseTTS):
 
     def _backward_pass(self, mel_specs, encoder_outputs, mask):
         """Run backwards decoder"""
+        if self.decoder_backward is None:
+            msg = "The backward decoder is only available with `bidirectional_decoder=True`."
+            raise RuntimeError(msg)
         decoder_outputs_b, alignments_b, _ = self.decoder_backward(
             encoder_outputs, torch.flip(mel_specs, dims=(1,)), mask
         )
@@ -187,6 +202,9 @@ class BaseTacotron(BaseTTS):
 
     def _coarse_decoder_pass(self, mel_specs, encoder_outputs, alignments, input_mask):
         """Double Decoder Consistency"""
+        if self.coarse_decoder is None:
+            msg = "The coarse decoder is only available with `double_decoder_consistency=True`."
+            raise RuntimeError(msg)
         T = mel_specs.shape[1]
         if T % self.coarse_decoder.r > 0:
             padding_size = self.coarse_decoder.r - (T % self.coarse_decoder.r)
@@ -210,29 +228,36 @@ class BaseTacotron(BaseTTS):
 
     def compute_gst(self, inputs, style_input, speaker_embedding=None):
         """Compute global style token"""
+        if self.gst_layer is None:
+            msg = "Global style tokens are only available with `use_gst=True`."
+            raise RuntimeError(msg)
+        gst_embedding_dim = self._gst_config.gst_embedding_dim
         if isinstance(style_input, dict):
             # multiply each style token with a weight
-            query = torch.zeros(1, 1, self.gst.gst_embedding_dim // 2).type_as(inputs)
+            query = torch.zeros(1, 1, gst_embedding_dim // 2).type_as(inputs)
             if speaker_embedding is not None:
                 query = torch.cat([query, speaker_embedding.reshape(1, 1, -1)], dim=-1)
 
             _GST = torch.tanh(self.gst_layer.style_token_layer.style_tokens)
-            gst_outputs = torch.zeros(1, 1, self.gst.gst_embedding_dim).type_as(inputs)
+            gst_outputs = torch.zeros(1, 1, gst_embedding_dim).type_as(inputs)
             for k_token, v_amplifier in style_input.items():
                 key = _GST[int(k_token)].unsqueeze(0).expand(1, -1, -1)
                 gst_outputs_att = self.gst_layer.style_token_layer.attention(query, key)
                 gst_outputs = gst_outputs + gst_outputs_att * v_amplifier
         elif style_input is None:
             # ignore style token and return zero tensor
-            gst_outputs = torch.zeros(1, 1, self.gst.gst_embedding_dim).type_as(inputs)
+            gst_outputs = torch.zeros(1, 1, gst_embedding_dim).type_as(inputs)
         else:
             # compute style tokens
-            gst_outputs = self.gst_layer(style_input, speaker_embedding)  # pylint: disable=not-callable
+            gst_outputs = self.gst_layer(style_input, speaker_embedding)
         inputs = self._concat_speaker_embedding(inputs, gst_outputs)
         return inputs
 
     def compute_capacitron_VAE_embedding(self, inputs, reference_mel_info, text_info=None, speaker_embedding=None):
         """Capacitron Variational Autoencoder"""
+        if self.capacitron_vae_layer is None:
+            msg = "Capacitron is only available with `use_capacitron_vae=True`."
+            raise RuntimeError(msg)
         (
             VAE_outputs,
             posterior_distribution,
@@ -241,7 +266,7 @@ class BaseTacotron(BaseTTS):
         ) = self.capacitron_vae_layer(
             reference_mel_info,
             text_info,
-            speaker_embedding,  # pylint: disable=not-callable
+            speaker_embedding,
         )
 
         VAE_outputs = VAE_outputs.to(inputs.device)
@@ -275,12 +300,36 @@ class BaseTacotron(BaseTTS):
         """Callback for setting values wrt gradual training schedule.
 
         Args:
-            trainer (TrainerTTS): TTS trainer object that is used to train this model.
+            trainer (trainer.Trainer): Trainer object that is used to train this model.
         """
-        if self.gradual_training:
-            r, trainer.config.batch_size = gradual_training_scheduler(trainer.total_steps_done, trainer.config)
+        if self.config.gradual_training:
+            r, batch_size = gradual_training_scheduler(trainer.total_steps_done, trainer.config)
+            if r != trainer.config.r or batch_size != trainer.config.batch_size:
+                # The trainer caches its data loaders, but they read `r` and `batch_size` when they are built, so
+                # drop them to have them rebuilt from the samples. Loaders passed in by the user are kept.
+                if trainer.train_samples:
+                    trainer.train_loader = None
+                if trainer.eval_samples:
+                    trainer.eval_loader = None
             trainer.config.r = r
+            trainer.config.batch_size = batch_size
             self.decoder.set_r(r)
             if trainer.config.bidirectional_decoder:
                 trainer.model.decoder_backward.set_r(r)
             logger.info("Number of output frames: %d", self.decoder.r)
+
+    def before_backward_pass(self, loss_dict: dict[str, Any], optimizer: list[torch.optim.Optimizer]) -> None:
+        # Extracting custom training specific operations for capacitron
+        # from the trainer
+        if self.config.use_capacitron_vae:
+            loss_dict["capacitron_vae_beta_loss"].backward()
+            optimizer[0].first_step()
+
+    def before_gradient_clipping(self) -> None:
+        if self.config.use_capacitron_vae:
+            # Capacitron model specific gradient clipping
+            model_params_to_clip = []
+            for name, param in self.named_parameters():
+                if param.requires_grad and name != "capacitron_vae_layer.beta":
+                    model_params_to_clip.append(param)
+            torch.nn.utils.clip_grad_norm_(model_params_to_clip, self._capacitron_config.capacitron_grad_clip)

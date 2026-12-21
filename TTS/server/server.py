@@ -1,5 +1,3 @@
-#!flask/bin/python
-
 """TTS demo server."""
 
 import argparse
@@ -16,15 +14,13 @@ from urllib.parse import parse_qs
 import torch
 import torchaudio
 
-try:
-    from flask import Flask, render_template, render_template_string, request, send_file
-except ImportError as e:
-    msg = "Server requires requires flask, use `pip install coqui-tts[server]`"
-    raise ImportError(msg) from e
-
 from TTS.api import TTS
 from TTS.utils.generic_utils import ConsoleFormatter, setup_logger
+from TTS.utils.import_utils import is_torch_greater_or_equal, optional_import
 from TTS.utils.manage import ModelManager
+
+with optional_import("Server", "coqui-tts[server]"):
+    from flask import Flask, render_template, render_template_string, request, send_file
 
 logger = logging.getLogger(__name__)
 setup_logger("TTS", level=logging.INFO, stream=sys.stdout, formatter=ConsoleFormatter())
@@ -64,7 +60,9 @@ def create_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--speakers_file_path", type=str, help="JSON file for multi-speaker model.", default=None)
     parser.add_argument("--port", type=int, default=5002, help="port to listen on.")
     parser.add_argument("--device", type=str, help="Device to run model on.", default="cpu")
-    parser.add_argument("--use_cuda", action=argparse.BooleanOptionalAction, default=False, help="true to use CUDA.")
+    parser.add_argument(
+        "--use_cuda", action=argparse.BooleanOptionalAction, default=False, help="DEPRECATED, use `--device cuda`."
+    )
     parser.add_argument(
         "--debug", action=argparse.BooleanOptionalAction, default=False, help="true to enable Flask debug mode."
     )
@@ -78,8 +76,6 @@ def create_argparser() -> argparse.ArgumentParser:
 # parse the args
 args = create_argparser().parse_args()
 
-manager = ModelManager(models_file=TTS.get_models_file_path())
-
 # update in-use models to the specified released models.
 model_path = None
 config_path = None
@@ -89,12 +85,13 @@ vocoder_config_path = None
 
 # CASE1: list pre-trained TTS models
 if args.list_models:
-    manager.list_models()
+    ModelManager().list_models()
     sys.exit(0)
 
 device = args.device
 if args.use_cuda:
     warnings.warn("`--use_cuda` is deprecated, use `--device cuda` instead.", DeprecationWarning, stacklevel=2)
+    device = "cuda"
 
 # CASE2: load models
 model_name = args.model_name if args.model_path is None else None
@@ -106,8 +103,16 @@ api = TTS(
     vocoder_path=args.vocoder_path,
     vocoder_config_path=args.vocoder_config_path,
     speakers_file_path=args.speakers_file_path,
-    # language_ids_file_path=args.language_ids_file_path,
 ).to(device)
+
+if getattr(api.synthesizer, "tts_model", None) is None:
+    logger.error(
+        "The tts-server requires a TTS model but '%s' did not initialize one. "
+        "Voice conversion and vocoder models are not supported by the server. "
+        "Please use a TTS model, e.g.: tts-server --model_name tts_models/en/ljspeech/tacotron2-DDC",
+        model_name or args.model_path,
+    )
+    sys.exit(1)
 
 # TODO: set this from SpeakerManager
 use_gst = api.synthesizer.tts_config.get("use_gst", False)
@@ -203,8 +208,8 @@ def tts():
                 text, speaker=speaker_idx, language=language_idx, style_wav=style_wav, speaker_wav=speaker_wav
             )
         except Exception as e:
-            logger.error("TTS synthesis failed: %s", str(e))
-            return {"error": f"TTS synthesis failed: {str(e)}"}, 500
+            logger.exception("TTS synthesis failed")
+            return {"error": f"TTS synthesis failed: {e!s}"}, 500
 
         out = io.BytesIO()
         api.synthesizer.save_wav(wavs, out)
@@ -275,7 +280,7 @@ def openai_tts():
       "model": "tts-1",           # ignored, defaults to args.model_name
       "voice": "alloy",           # required: a speaker ID or a file/folder for voice cloning
       "input": "Hello world!",    # required text to speak
-      "response_format": "wav"    # optional: wav, opus, aac, flac, wav, pcm (alternative to format)
+      "response_format": "wav"    # optional: mp3 (default), wav, opus, aac, flac, pcm
     }
     """
     payload = request.get_json(force=True)
@@ -295,9 +300,20 @@ def openai_tts():
 
     # here we ignore payload["model"] since its loaded at startup
 
-    def _save_audio(waveform, sample_rate, format_args):
+    def _save_audio(waveform, sample_rate, fmt, out_sample_rate=None):
         buf = io.BytesIO()
-        torchaudio.save(buf, waveform, sample_rate, **format_args)
+        if is_torch_greater_or_equal("2.9"):
+            # torchaudio.save hands off to torchcodec from torch 2.9, which ignores `format` and picks
+            # the container from the file extension, so saving to a BytesIO fails. Encode directly.
+            from torchcodec.encoders import AudioEncoder
+
+            AudioEncoder(waveform, sample_rate=sample_rate).to_file_like(buf, fmt, sample_rate=out_sample_rate)
+        elif fmt == "opus" and "ffmpeg" not in torchaudio.list_audio_backends():
+            # torchaudio's soundfile backend only writes Opus as ogg + encoding="opus", and does not resample
+            waveform = torchaudio.functional.resample(waveform, sample_rate, out_sample_rate)
+            torchaudio.save(buf, waveform, out_sample_rate, format="ogg", encoding="opus")
+        else:
+            torchaudio.save(buf, waveform, sample_rate, format=fmt)
         buf.seek(0)
         return buf
 
@@ -325,7 +341,7 @@ def openai_tts():
             "wav": "audio/wav",
             "mp3": "audio/mpeg",
             "opus": "audio/ogg",
-            "aac": "audio/aac",
+            "aac": "audio/mp4",  # AAC in an MP4/M4A container, not raw ADTS
             "flac": "audio/flac",
             "pcm": "audio/L16",
         }
@@ -336,10 +352,12 @@ def openai_tts():
             return send_file(out, mimetype=mimetype)
 
         format_dispatch = {
-            "mp3": lambda: _save_audio(waveform, sample_rate, {"format": "mp3"}),
-            "opus": lambda: _save_audio(waveform, sample_rate, {"format": "ogg", "encoding": "opus"}),
-            "aac": lambda: _save_audio(waveform, sample_rate, {"format": "mp4", "encoding": "aac"}),  # m4a container
-            "flac": lambda: _save_audio(waveform, sample_rate, {"format": "flac"}),
+            "mp3": lambda: _save_audio(waveform, sample_rate, "mp3"),
+            # Opus in Ogg. torchcodec only encodes Opus at 8, 12, 16, 24 or 48 kHz; torchaudio's ffmpeg
+            # backend resamples, and its "ogg" picks libvorbis.
+            "opus": lambda: _save_audio(waveform, sample_rate, "opus", 48000),
+            "aac": lambda: _save_audio(waveform, sample_rate, "mp4"),  # m4a container
+            "flac": lambda: _save_audio(waveform, sample_rate, "flac"),
             "pcm": lambda: _save_pcm(waveform),
         }
 

@@ -1,8 +1,11 @@
+import contextlib
 import logging
 import os
 import re
 import textwrap
+import unicodedata
 from functools import cached_property
+from typing import Any
 
 import torch
 from ko_speech_tools import hangul_romanize
@@ -11,34 +14,10 @@ from tokenizers import Tokenizer
 
 from TTS.tts.layers.xtts.zh_num2words import TextNorm as zh_num2words
 from TTS.tts.utils.text.cleaners import collapse_whitespace, lowercase
+from TTS.utils.import_utils import optional_import
+from TTS.utils.sentence_splitters import YasbdSentenceSplitter
 
 logger = logging.getLogger(__name__)
-
-
-def get_spacy_lang(lang):
-    try:
-        from spacy.lang.ar import Arabic
-        from spacy.lang.en import English
-        from spacy.lang.es import Spanish
-        from spacy.lang.hi import Hindi
-        from spacy.lang.ja import Japanese
-        from spacy.lang.zh import Chinese
-    except ImportError as e:
-        raise ImportError("enable_text_splitting=True requires Spacy: pip install spacy[ja]") from e
-    """Return Spacy language used for sentence splitting."""
-    if lang == "zh":
-        return Chinese()
-    elif lang == "ja":
-        return Japanese()
-    elif lang == "ar":
-        return Arabic()
-    elif lang == "es":
-        return Spanish()
-    elif lang == "hi":
-        return Hindi()
-    else:
-        # For most languages, English does the job
-        return English()
 
 
 def split_sentence(text, lang, text_split_length=250):
@@ -46,31 +25,29 @@ def split_sentence(text, lang, text_split_length=250):
     text_splits = []
     if text_split_length is not None and len(text) >= text_split_length:
         text_splits.append("")
-        nlp = get_spacy_lang(lang)
-        nlp.add_pipe("sentencizer")
-        doc = nlp(text)
-        for sentence in doc.sents:
-            if len(text_splits[-1]) + len(str(sentence)) <= text_split_length:
+        for sentence in YasbdSentenceSplitter(lang).segment(text):
+            # +1 for the space between sentences
+            if len(text_splits[-1]) + 1 + len(sentence) <= text_split_length:
                 # if the last sentence + the current sentence is less than the text_split_length
                 # then add the current sentence to the last sentence
-                text_splits[-1] += " " + str(sentence)
+                text_splits[-1] += " " + sentence
                 text_splits[-1] = text_splits[-1].lstrip()
-            elif len(str(sentence)) > text_split_length:
+            elif len(sentence) > text_split_length:
                 # if the current sentence is greater than the text_split_length
-                for line in textwrap.wrap(
-                    str(sentence),
-                    width=text_split_length,
-                    drop_whitespace=True,
-                    break_on_hyphens=False,
-                    tabsize=1,
-                ):
-                    text_splits.append(str(line))
+                text_splits.extend(
+                    textwrap.wrap(
+                        sentence,
+                        width=text_split_length,
+                        drop_whitespace=True,
+                        break_on_hyphens=False,
+                        tabsize=1,
+                    )
+                )
             else:
-                text_splits.append(str(sentence))
+                text_splits.append(sentence)
 
-        if len(text_splits) > 1:
-            if text_splits[0] == "":
-                del text_splits[0]
+        if len(text_splits) > 1 and text_splits[0] == "":
+            del text_splits[0]
     else:
         text_splits = [text.lstrip()]
 
@@ -484,6 +461,17 @@ _currency_re = {
     "EUR": re.compile(r"(([0-9\.\,]*[0-9]+€)|((€[0-9\.\,]*[0-9]+)))"),
 }
 
+# English clock times such as 11:08, 8:00 AM, 7:05pm or 9:30 a.m. (but not 10:30:45).
+# NOTE: This is intentionally separate from TTS/tts/utils/text/english/time_norm.py (used by
+# `english_cleaners`). XTTS checkpoints were trained on the output of this module's cleaners
+# (num2words-based), so it follows its own conventions, e.g. it only adds "a m"/"p m" when the
+# text specifies it or the hour is unambiguously in 24-hour format.
+_time_en_re = re.compile(
+    r"(?<![\w:])([01]?[0-9]|2[0-4]):([0-5][0-9])(?![\d:])(?:\s?([ap])(?:m\b|\.m\b(\.)?))?", re.IGNORECASE
+)
+# A minus sign directly in front of a number, e.g. -5 (but not 555-1234 or covid-19)
+_negative_en_re = re.compile(r"(?<![\w-])-(?=\d)")
+
 _comma_number_re = re.compile(r"\b\d{1,3}(,\d{3})*(\.\d+)?\b")
 _dot_number_re = re.compile(r"\b\d{1,3}(.\d{3})*(\,\d+)?\b")
 _decimal_number_re = re.compile(r"([0-9]+[.,][0-9]+)")
@@ -546,20 +534,51 @@ def _expand_number(m, lang="en"):
     return num2words(int(m.group(0)), lang=lang)
 
 
+def _expand_time_en(m: re.Match) -> str:
+    hour, minute, am_pm, final_dot = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
+    if hour == 24 and minute != 0:
+        return m.group(0)
+    # Hours 0, 13-24 are unambiguously 24-hour format: speak them as 12-hour times
+    if hour == 0 or hour == 24:
+        hour = 12
+        am_pm = am_pm or "a"
+    elif hour > 12:
+        hour -= 12
+        am_pm = am_pm or "p"
+    words = [num2words(hour, lang="en")]
+    if minute == 0:
+        if am_pm is None:
+            words.append("o'clock")
+    elif minute < 10:
+        words += ["oh", num2words(minute, lang="en")]
+    else:
+        words.append(num2words(minute, lang="en"))
+    if am_pm is not None:
+        words += [am_pm.lower(), "m"]
+    text = " ".join(words)
+    # Drop the final dot of "a.m." mid-sentence, but keep it when it ends the text,
+    # where it doubles as the sentence-final period.
+    if final_dot and not m.string[m.end() :].strip():
+        text += "."
+    return text
+
+
 def expand_numbers_multilingual(text, lang="en"):
     if lang == "zh":
         text = zh_num2words()(text)
     else:
+        if lang == "en":
+            text = re.sub(_time_en_re, _expand_time_en, text)
+            text = re.sub(_negative_en_re, "minus ", text)
         if lang in ["en", "ru"]:
             text = re.sub(_comma_number_re, _remove_commas, text)
         else:
             text = re.sub(_dot_number_re, _remove_dots, text)
-        try:
+        # currency expansion is not supported for all languages
+        with contextlib.suppress(Exception):
             text = re.sub(_currency_re["GBP"], lambda m: _expand_currency(m, lang, "GBP"), text)
             text = re.sub(_currency_re["USD"], lambda m: _expand_currency(m, lang, "USD"), text)
             text = re.sub(_currency_re["EUR"], lambda m: _expand_currency(m, lang, "EUR"), text)
-        except:
-            pass
         if lang != "tr":
             text = re.sub(_decimal_number_re, lambda m: _expand_decimal_point(m, lang), text)
         text = re.sub(_ordinal_re[lang], lambda m: _expand_ordinal(m, lang), text)
@@ -570,9 +589,10 @@ def expand_numbers_multilingual(text, lang="en"):
 def multilingual_cleaners(text, lang):
     text = text.replace('"', "")
     if lang == "tr":
-        text = text.replace("İ", "i")
-        text = text.replace("Ö", "ö")
-        text = text.replace("Ü", "ü")
+        # str.lower() does "I" -> "i", "İ" -> "i" + U+0307, but in Turkish they are capitals
+        # of "ı/i". NFC first, so that a decomposed "İ" ("I" + U+0307) is treated like "İ".
+        text = unicodedata.normalize("NFC", text)
+        text = text.replace("I", "ı").replace("İ", "i")
     text = lowercase(text)
     text = expand_numbers_multilingual(text, lang)
     text = expand_abbreviations_multilingual(text, lang)
@@ -582,10 +602,9 @@ def multilingual_cleaners(text, lang):
 
 
 def chinese_transliterate(text):
-    try:
+    with optional_import("Chinese", "coqui-tts[zh]"):
         import pypinyin
-    except ImportError as e:
-        raise ImportError("Chinese requires: pypinyin") from e
+
     return "".join(
         [p[0] for p in pypinyin.pinyin(text, style=pypinyin.Style.TONE3, heteronym=False, neutral_tone_with_five=True)]
     )
@@ -597,14 +616,11 @@ def japanese_cleaners(text, katsu):
     return text
 
 
-DEFAULT_VOCAB_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../data/tokenizer.json")
-
-
 class VoiceBpeTokenizer:
-    def __init__(self, vocab_file=None):
+    def __init__(self, vocab_file: str | os.PathLike[Any] | None = None):
         self.tokenizer = None
         if vocab_file is not None:
-            self.tokenizer = Tokenizer.from_file(vocab_file)
+            self.tokenizer = Tokenizer.from_file(str(vocab_file))
         self.char_limits = {
             "en": 250,
             "de": 253,

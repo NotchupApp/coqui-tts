@@ -259,7 +259,7 @@ class CheckpointedLayer(nn.Module):
         self.wrap = wrap
 
     def forward(self, x, *args, **kwargs):
-        for k, v in kwargs.items():
+        for v in kwargs.values():
             assert not (isinstance(v, torch.Tensor) and v.requires_grad)  # This would screw up checkpointing.
         partial = functools.partial(self.wrap, **kwargs)
         return partial(x, *args)
@@ -303,7 +303,7 @@ class TypicalLogitsWarper(LogitsProcessor):
         self.mass = mass
         self.min_tokens_to_keep = min_tokens_to_keep
 
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         # calculate entropy
         normalized = torch.nn.functional.log_softmax(scores, dim=-1)
         p = torch.exp(normalized)

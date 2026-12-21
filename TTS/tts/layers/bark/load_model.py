@@ -1,5 +1,3 @@
-import contextlib
-import functools
 import hashlib
 import logging
 import os
@@ -10,15 +8,6 @@ import tqdm
 
 from TTS.tts.layers.bark.model import GPT, GPTConfig
 from TTS.tts.layers.bark.model_fine import FineGPT, FineGPTConfig
-
-if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
-    autocast = functools.partial(torch.autocast, device_type="cuda", dtype=torch.bfloat16)
-else:
-
-    @contextlib.contextmanager
-    def autocast():
-        yield
-
 
 # hold models in global scope to lazy load
 
@@ -48,31 +37,6 @@ def _download(from_s3_path, to_local_path, CACHE_DIR):
         raise ValueError("ERROR, something went wrong")
 
 
-class InferenceContext:
-    def __init__(self, benchmark=False):
-        # we can't expect inputs to be the same length, so disable benchmarking by default
-        self._chosen_cudnn_benchmark = benchmark
-        self._cudnn_benchmark = None
-
-    def __enter__(self):
-        self._cudnn_benchmark = torch.backends.cudnn.benchmark
-        torch.backends.cudnn.benchmark = self._chosen_cudnn_benchmark
-
-    def __exit__(self, exc_type, exc_value, exc_traceback):
-        torch.backends.cudnn.benchmark = self._cudnn_benchmark
-
-
-if torch.cuda.is_available():
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-
-
-@contextlib.contextmanager
-def inference_mode():
-    with InferenceContext(), torch.inference_mode(), torch.no_grad(), autocast():
-        yield
-
-
 def clear_cuda_cache():
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -84,10 +48,7 @@ def load_model(ckpt_path, device, config, model_type="text"):
 
     if device == "cpu":
         logger.warning("No GPU being used. Careful, inference might be extremely slow!")
-    if model_type == "text":
-        ConfigClass = GPTConfig
-        ModelClass = GPT
-    elif model_type == "coarse":
+    if model_type == "text" or model_type == "coarse":
         ConfigClass = GPTConfig
         ModelClass = GPT
     elif model_type == "fine":
@@ -136,9 +97,9 @@ def load_model(ckpt_path, device, config, model_type="text"):
         if k.startswith(unwanted_prefix):
             state_dict[k[len(unwanted_prefix) :]] = state_dict.pop(k)
     extra_keys = set(state_dict.keys()) - set(model.state_dict().keys())
-    extra_keys = set(k for k in extra_keys if not k.endswith(".attn.bias"))
+    extra_keys = {k for k in extra_keys if not k.endswith(".attn.bias")}
     missing_keys = set(model.state_dict().keys()) - set(state_dict.keys())
-    missing_keys = set(k for k in missing_keys if not k.endswith(".attn.bias"))
+    missing_keys = {k for k in missing_keys if not k.endswith(".attn.bias")}
     if len(extra_keys) != 0:
         raise ValueError(f"extra keys found: {extra_keys}")
     if len(missing_keys) != 0:

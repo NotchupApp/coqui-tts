@@ -25,10 +25,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "coqui-tts"
-version = "0.27.2"
+version = "0.29.0"
 description = "Deep learning for Text to Speech."
 readme = "README.md"
-requires-python = ">=3.10, <3.14"
+requires-python = ">=3.11"
 license = {text = "MPL-2.0"}
 authors = [
     {name = "Eren Gölge", email = "egolge@coqui.ai"}
@@ -39,10 +39,11 @@ maintainers = [
 classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
@@ -59,8 +60,6 @@ dependencies = [
     # Core
     "numpy>=1.26.0",
     "scipy>=1.13.0",
-    "torch>=2.1,<2.9",
-    "torchaudio>=2.1.0,<2.9",
     "soundfile>=0.12.0",
     "librosa>=0.11.0",
     "numba>=0.58.0",
@@ -69,37 +68,58 @@ dependencies = [
     "anyascii>=0.3.0",
     "pyyaml>=6.0",
     "fsspec[http]>=2023.6.0",
+    "requests>=2.31.0",
     "packaging>=23.1",
-    "typing_extensions>=4.10",
+    "typing_extensions>=4.13",
     # Inference
-    "pysbd>=0.3.4",
+    "yasbd-lib>=1.1.1,<2.0",
     # Training
-    "matplotlib>=3.8.4",
+    "matplotlib>=3.9.0",
     # Coqui stack
-    "coqui-tts-trainer>=0.3.0,<0.4.0",
-    "coqpit-config>=0.2.0,<0.3.0",
+    "coqui-tts-trainer>=0.5.0,<0.6.0",
+    "coqpit-config>=0.2.5,<0.3.0",
     "monotonic-alignment-search>=0.1.0",
     "ko-speech-tools>=0.1.0",
-    # Gruut + supported languages
-    "gruut[de,es,fr]>=2.4.0",
     # Tortoise
     "einops>=0.6.0",
-    "transformers>=4.52.1,<4.56",
-    # Bark
-    "encodec>=0.1.1",
+    "transformers>=4.57",
+    "tokenizers>=0.22.0",
+    "huggingface-hub>=0.36.0",
     # XTTS
     "num2words>=0.5.14",
 ]
 
 [project.optional-dependencies]
+cpu = [
+    "torch>=2.2",
+    "torchaudio>=2.2.0",
+]
+cuda = [
+    "torch>=2.2",
+    "torchaudio>=2.2.0",
+]
+# torchcodec needed from torch>=2.9
+codec = [
+    "torchcodec>=0.8.0",
+]
+codec-cuda = [
+    "torchcodec>=0.8.0",
+]
 # Only used in notebooks
 notebooks = [
     "bokeh>=3.0.3",
-    "pandas>=1.4,<3.0",
-    "umap-learn>=0.5.1",
+    "pandas>=1.5,<3.0",
+    "tqdm[notebook]>=4.64.1",
+    "umap-learn>=0.5.8",
 ]
 # For running the TTS server
 server = ["flask>=3.0.0"]
+# For ONNX export and inference
+onnx = [
+    "onnx>=1.16",
+    # TODO: remove marker once onnxruntime publishes Python 3.15 wheels
+    "onnxruntime>=1.18; python_version < '3.15'",
+]
 # Language-specific dependencies, mainly for G2P
 # Bangla
 bn = [
@@ -109,7 +129,7 @@ bn = [
 ]
 # Korean
 ko = [
-    "ko-speech-tools[g2p]>=0.1.0",
+    "ko-speech-tools[g2p]>=0.1.0; python_version < '3.14'",
 ]
 # Japanese
 ja = [
@@ -124,28 +144,80 @@ zh = [
 # All language-specific dependencies
 languages = [
     "coqui-tts[bn,ja,ko,zh]",
+    "gruut[de,es,fr]>=2.4.0",
+    "gruut-ipa>=0.12.0",
     "uroman>=1.3.1.1",
 ]
-# Installs all extras (except dev and docs)
+# Installs all extras (except torch, dev and docs)
 all = [
-    "coqui-tts[notebooks,server,bn,ja,ko,zh]",
+    "coqui-tts[notebooks,server,languages,onnx]",
 ]
+
+[tool.uv]
+default-groups = ["dev", "test"]
+required-environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'"
+]
+conflicts = [
+  [
+    { extra = "cpu" },
+    { extra = "cuda" },
+  ],
+  [
+    { extra = "codec" },
+    { extra = "codec-cuda" },
+  ],
+]
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cpu", extra = "cpu" },
+  { index = "pytorch-cuda", extra = "cuda" },
+]
+torchaudio = [
+  { index = "pytorch-cpu", extra = "cpu" },
+  { index = "pytorch-cuda", extra = "cuda" },
+]
+torchcodec = [
+  { index = "pytorch-cpu", extra = "codec" },
+  { index = "pytorch-cuda", extra = "codec-cuda" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
 
 [dependency-groups]
 dev = [
+    "prek>=0.5",
+    "ruff==0.17.0",
+    "ty>=1.1.0",
+]
+test = [
     "coverage[toml]>=7",
-    "pre-commit>=4",
-    "pytest>=8",
-    "ruff==0.9.1",
+    "pytest>=9",
+    # Optional sentence splitter backends
+    "pysbd>=0.3.4",
+    "sentencex>=1.0.39",
+    "spacy>=3.8.13",
 ]
 # Dependencies for building the documentation
 docs = [
-    "furo>=2024.8.6",
-    "myst-parser==3.0.1",
-    "sphinx==7.4.7",
+    "furo>=2025.9.25",
+    "myst-parser==4.0.1",
+    "sphinx==8.1.3",
     "sphinx_inline_tabs>=2023.4.21",
     "sphinx_copybutton>=0.5.2",
     "linkify-it-py>=2.0.3",
+    "click_extra[sphinx]>=7.3.0",  # Converts Github Markdown admonitions
+
 ]
 
 [project.urls]
@@ -163,10 +235,10 @@ tts-server = "TTS.server.server:main"
 exclude = [
     "/.github",
     "/.gitignore",
-    "/.pre-commit-config.yaml",
     "/.readthedocs.yml",
     "/Makefile",
     "/dockerfiles",
+    "/prek.toml",
     "/scripts",
     "/tests",
 ]
@@ -176,7 +248,6 @@ packages = ["TTS"]
 
 [tool.ruff]
 line-length = 120
-extend-exclude = ["*.ipynb"]
 lint.extend-select = [
     "B033", # duplicate-value
     "C416", # unnecessary-comprehension
@@ -201,16 +272,19 @@ lint.extend-select = [
 ]
 
 lint.ignore = [
+    "COM812", # not recommended with formatter
     "E722", # bare except (TODO: fix these)
     "E731", # don't use lambdas
     "E741", # ambiguous variable name
     "F821", # TODO: enable
     "F841", # TODO: enable
+    "N999", # invalid module name (TTS)
+    "PLC0415", # TODO: enable
+    "PLR0402", # allow `import torch.nn as nn`
     "PLW0602", # TODO: enable
     "PLW2901", # TODO: enable
     "PLW0127", # TODO: enable
     "PLW0603", # TODO: enable
-    "UP038",  # deprecated rule
 ]
 
 [tool.ruff.lint.pylint]
@@ -234,3 +308,13 @@ skip_empty = true
 [tool.coverage.run]
 parallel = true
 source = ["TTS"]
+
+[tool.ty]
+baseline = "ty-baseline.json"
+src.include = ["TTS"]
+
+# Config subclasses intentionally narrow fields of their base classes,
+# e.g. `lr: float` when the model doesn't support a list of learning rates.
+[[tool.ty.overrides]]
+include = ["TTS/config/**", "TTS/*/configs/**"]
+rules = { incompatible-mutable-override = "ignore" }

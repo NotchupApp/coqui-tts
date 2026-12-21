@@ -1,3 +1,4 @@
+import pytest
 import torch as T
 
 from TTS.tts.utils.helpers import (
@@ -11,7 +12,7 @@ from TTS.tts.utils.helpers import (
 )
 
 
-def test_average_over_durations():  # pylint: disable=no-self-use
+def test_average_over_durations():
     pitch = T.rand(1, 1, 128)
 
     durations = T.randint(1, 5, (1, 21))
@@ -47,11 +48,8 @@ def test_segment():
     for idx, start_indx in enumerate(segment_ids):
         assert x[idx, :, start_indx : start_indx + 4].sum() == segments[idx, :, :].sum()
 
-    try:
-        segments = segment(x, segment_ids, segment_size=10)
-        raise Exception("Should have failed")
-    except:
-        pass
+    with pytest.raises(RuntimeError):
+        segment(x, segment_ids, segment_size=10)
 
     segments = segment(x, segment_ids, segment_size=10, pad_short=True)
     for idx, start_indx in enumerate(segment_ids):
@@ -64,16 +62,18 @@ def test_rand_segments():
     segments, seg_idxs = rand_segments(x, x_lens, segment_size=2)
     assert segments.shape == (2, 3, 2)
     assert all(seg_idxs >= 0), seg_idxs
-    try:
-        segments, _ = rand_segments(x, x_lens, segment_size=5)
-        raise Exception("Should have failed")
-    except:
-        pass
+    with pytest.raises(AssertionError):
+        rand_segments(x, x_lens, segment_size=5)
     x_lens_back = x_lens.clone()
     segments, seg_idxs = rand_segments(x, x_lens.clone(), segment_size=5, pad_short=True, let_short_samples=True)
     assert segments.shape == (2, 3, 5)
     assert all(seg_idxs >= 0), seg_idxs
     assert all(x_lens_back == x_lens)
+
+    # without lengths, the full length of each sample is used
+    segments, seg_idxs = rand_segments(x, segment_size=3)
+    assert segments.shape == (2, 3, 3)
+    assert all((seg_idxs >= 0) & (seg_idxs <= 1)), seg_idxs
 
 
 def test_generate_path():

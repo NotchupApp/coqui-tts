@@ -14,7 +14,6 @@ from TTS.utils.audio.torch_transforms import TorchSTFT
 logger = logging.getLogger(__name__)
 
 
-# pylint: disable=abstract-method
 # relates https://github.com/pytorch/pytorch/issues/42305
 class L1LossMasked(nn.Module):
     def __init__(self, seq_len_norm):
@@ -146,7 +145,6 @@ class SSIMLoss(torch.nn.Module):
 
 
 class AttentionEntropyLoss(nn.Module):
-    # pylint: disable=R0201
     def forward(self, align):
         """
         Forces attention to be more decisive by penalizing
@@ -166,7 +164,7 @@ class BCELossMasked(nn.Module):
         pos_weight (float): weight for positive samples. If set < 1, penalize early stopping. Defaults to None.
     """
 
-    def __init__(self, pos_weight: float = None):
+    def __init__(self, pos_weight: float | None = None):
         super().__init__()
         self.register_buffer("pos_weight", torch.tensor([pos_weight]))
 
@@ -267,7 +265,6 @@ class GuidedAttentionLoss(torch.nn.Module):
 
 
 class Huber(nn.Module):
-    # pylint: disable=R0201
     def forward(self, x, y, length=None):
         """
         Shapes:
@@ -312,7 +309,7 @@ class ForwardSumLoss(nn.Module):
 class NLLLoss(nn.Module):
     """Negative log likelihood loss."""
 
-    def forward(self, log_prob: torch.Tensor) -> dict:  # pylint: disable=no-self-use
+    def forward(self, log_prob: torch.Tensor) -> dict:
         """Compute the loss.
 
         Args:
@@ -353,9 +350,9 @@ class TacotronLoss(torch.nn.Module):
 
         # postnet and decoder loss
         if c.loss_masking:
-            self.criterion = L1LossMasked(c.seq_len_norm) if c.model in ["Tacotron"] else MSELossMasked(c.seq_len_norm)
+            self.criterion = L1LossMasked(c.seq_len_norm) if c.model == "Tacotron" else MSELossMasked(c.seq_len_norm)
         else:
-            self.criterion = nn.L1Loss() if c.model in ["Tacotron"] else nn.MSELoss()
+            self.criterion = nn.L1Loss() if c.model == "Tacotron" else nn.MSELoss()
         # guided attention loss
         if c.ga_alpha > 0:
             self.criterion_ga = GuidedAttentionLoss(sigma=ga_sigma)
@@ -366,7 +363,6 @@ class TacotronLoss(torch.nn.Module):
         if c.postnet_ssim_alpha > 0 or c.decoder_ssim_alpha > 0:
             self.criterion_ssim = SSIMLoss()
         # stopnet loss
-        # pylint: disable=not-callable
         self.criterion_st = BCELossMasked(pos_weight=torch.tensor(self.stopnet_pos_weight)) if c.stopnet else None
 
         # For dev pruposes only
@@ -391,7 +387,7 @@ class TacotronLoss(torch.nn.Module):
     ):
         # decoder outputs linear or mel spectrograms for Tacotron and Tacotron2
         # the target should be set acccordingly
-        postnet_target = linear_input if self.config.model.lower() in ["tacotron"] else mel_input
+        postnet_target = linear_input if self.config.model.lower() == "tacotron" else mel_input
 
         return_dict = {}
         # remove lengths if no masking is applied
@@ -555,13 +551,13 @@ def mse_loss_custom(x, y):
     """MSE loss using the torch back-end without reduction.
     It uses less VRAM than the raw code"""
     expanded_x, expanded_y = torch.broadcast_tensors(x, y)
-    return torch._C._nn.mse_loss(expanded_x, expanded_y, 0)  # pylint: disable=protected-access, c-extension-no-member
+    return torch._C._nn.mse_loss(expanded_x, expanded_y, 0)
 
 
 class MDNLoss(nn.Module):
     """Mixture of Density Network Loss as described in https://arxiv.org/pdf/2003.01950.pdf."""
 
-    def forward(self, logp, text_lengths, mel_lengths):  # pylint: disable=no-self-use
+    def forward(self, logp, text_lengths, mel_lengths):
         """
         Shapes:
             mu: [B, D, T]

@@ -35,12 +35,13 @@ passed in `speaker`, the resulting voice will be cached in `voice_dir`. If that
 voice already exists, it is overwritten. Subsequent calls can then use that
 `speaker` without having to provide reference audio again.
 
-`voice_dir` defaults to a subfolder `voices/` in the folder of the model
-checkpoint. For models used by name, e.g.
-`tts_models/multilingual/multi-dataset/xtts_v2`, this would be
-`~/.local/share/tts/tts_models--multilingual--multi-dataset--xtts_v2/voices/`
-(on Linux, see the [FAQ](faq.md#where-does-coqui-store-downloaded-models) for
-default model locations on other platforms).
+- **Models loaded by name:** `voice_dir` defaults to
+  `$XDG_DATA_HOME/tts/<MODEL_NAME>/voices`, e.g. for XTTS on Linux this would be
+  `~/.local/share/tts/tts_models--multilingual--multi-dataset--xtts_v2/voices/`
+  (see the [FAQ](faq.md#where-does-coqui-store-downloaded-models) for
+  default model locations on other platforms).
+- **Models loaded by path:** `voice_dir` defaults to a subfolder `voices/` in the
+  folder of the model checkpoint.
 
 ### Python API
 
@@ -56,17 +57,17 @@ api = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(device)
 
 # 1. Clone the voice from `speaker_wav` and cache it under a custom speaker ID
 api.tts_to_file(
-  text="Hello world",
-  speaker_wav=["my/cloning/audio.wav", "my/cloning/audio2.wav"],
-  speaker="MySpeaker1",
-  language="en",
+    text="Hello world",
+    speaker_wav=["my/cloning/audio.wav", "my/cloning/audio2.wav"],
+    speaker="MySpeaker1",
+    language="en",
 )
 
 # 2. The voice can now be reused without providing reference audio
 api.tts_to_file(
-  text="Hello world",
-  speaker="MySpeaker1",
-  language="en",
+    text="Hello world",
+    speaker="MySpeaker1",
+    language="en",
 )
 ```
 
@@ -105,21 +106,22 @@ We can then print the metadata:
 
 ```python
 import torch
+
 voice = torch.load("wavlm-voices/LJ.pth", map_location="cpu")
 print(voice["metadata"])
 ```
 
 ```python
 {
-  'model': {'name': 'wavlm', 'layer': 6},
-  'speaker_id': 'LJ',
-  'source_files': [
-    'tests/data/ljspeech/wavs/LJ001-0001.wav',
-    'tests/data/ljspeech/wavs/LJ001-0002.wav',
-    ...,
-  ],
-  'created_at': '2025-06-25T12:17+00:00',
-  'coqui_version': '0.27.0',
+    "model": {"name": "wavlm", "layer": 6},
+    "speaker_id": "LJ",
+    "source_files": [
+        "tests/data/ljspeech/wavs/LJ001-0001.wav",
+        "tests/data/ljspeech/wavs/LJ001-0002.wav",
+        ...,
+    ],
+    "created_at": "2025-06-25T12:17+00:00",
+    "coqui_version": "0.27.0",
 }
 ```
 

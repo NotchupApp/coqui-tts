@@ -101,29 +101,33 @@ Load one of the dataset supported by 🐸TTS. You can also consult the
 provides for many datasets.
 
 ```python
-from TTS.tts.configs.shared_configs import BaseDatasetConfig
+from TTS.config.shared_configs import BaseDatasetConfig
+from TTS.tts.configs.vits_config import VitsConfig
 from TTS.tts.datasets import load_tts_samples
 
 
 # dataset config for one of the pre-defined datasets
-dataset_config = BaseDatasetConfig(
-    formatter="vctk", meta_file_train="", language="en-us", path="dataset-path")
-)
+dataset_config = BaseDatasetConfig(formatter="vctk", meta_file_train="", language="en-us", path="dataset-path")
+
+config = VitsConfig(datasets=[dataset_config])
 
 # load training samples
-train_samples, eval_samples = load_tts_samples(dataset_config, eval_split=True)
+train_samples, eval_samples = load_tts_samples(config, eval_split=True)
 ```
 
 Load a custom dataset with a custom formatter.
 
 ```python
+import os
+
+from TTS.config.shared_configs import BaseDatasetConfig
+from TTS.tts.configs.vits_config import VitsConfig
 from TTS.tts.datasets import load_tts_samples, register_formatter
 
 
 # custom formatter implementation
-def formatter(root_path, manifest_file, **kwargs):  # pylint: disable=unused-argument
-    """Assumes each line as ```<filename>|<transcription>```
-    """
+def formatter(root_path, manifest_file, **kwargs):
+    """Assumes each line as ```<filename>|<transcription>```"""
     txt_file = os.path.join(root_path, manifest_file)
     items = []
     speaker_name = "my_speaker"
@@ -132,15 +136,18 @@ def formatter(root_path, manifest_file, **kwargs):  # pylint: disable=unused-arg
             cols = line.split("|")
             wav_file = os.path.join(root_path, "wavs", cols[0])
             text = cols[1]
-            items.append({"text":text, "audio_file":wav_file, "speaker_name":speaker_name, "root_path": root_path})
+            items.append({"text": text, "audio_file": wav_file, "speaker_name": speaker_name, "root_path": root_path})
     return items
 
-register_formatter("custom_formatter_name", formatter) # Use the custom formatter name in the dataset config
+
+register_formatter("custom_formatter_name", formatter)  # Use the custom formatter name in the dataset config
 dataset_config = BaseDatasetConfig(
-    formatter="custom_formatter_name", meta_file_train="", language="en-us", path="dataset-path")
+    formatter="custom_formatter_name", meta_file_train="", language="en-us", path="dataset-path"
 )
+config = VitsConfig(datasets=[dataset_config])
+
 # load training samples
-train_samples, eval_samples = load_tts_samples(dataset_config, eval_split=True)
+train_samples, eval_samples = load_tts_samples(config, eval_split=True)
 ```
 
 See {py:class}`~TTS.tts.datasets.TTSDataset`, a generic Pytorch `Dataset` implementation for the `tts` models.

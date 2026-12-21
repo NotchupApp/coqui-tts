@@ -16,9 +16,11 @@ from TTS.tts.configs.tortoise_config import TortoiseConfig
 from TTS.tts.models.tortoise import Tortoise
 
 config = TortoiseConfig()
-model = Tortoise.init_from_config(config)
+model = Tortoise(config)
 model.load_checkpoint(config, checkpoint_dir="paths/to/models_dir/", eval=True)
 model.to("cuda")
+
+text = "Hello, my name is Manmay, how are you?"
 
 # Random speaker
 output_dict = model.synthesize(text)
@@ -31,26 +33,33 @@ Using 🐸TTS API:
 
 ```python
 from TTS.api import TTS
+
 tts = TTS("tts_models/en/multi-dataset/tortoise-v2").to("cuda")
 
 # Clone voice and cache it with the custom ID `lj`
 # with custom inference settings overriding defaults.
-tts.tts_to_file(text="Hello, my name is Manmay , how are you?",
-                file_path="output.wav",
-                speaker_wav=["tests/data/ljspeech/wavs/LJ001-0001.wav"],
-                speaker="lj",
-                num_autoregressive_samples=1,
-                diffusion_iterations=10)
+tts.tts_to_file(
+    text="Hello, my name is Manmay , how are you?",
+    file_path="output.wav",
+    speaker_wav=["tests/data/ljspeech/wavs/LJ001-0001.wav"],
+    speaker="lj",
+    num_autoregressive_samples=1,
+    diffusion_iterations=10,
+)
 
 # Using presets with the same voice after it is cached.
-tts.tts_to_file(text="Hello, my name is Manmay , how are you?",
-                file_path="output.wav",
-                speaker="lj",
-                preset="ultra_fast")
+tts.tts_to_file(
+    text="Hello, my name is Manmay , how are you?",
+    file_path="output.wav",
+    speaker="lj",
+    preset="ultra_fast",
+)
 
 # Random voice generation
-tts.tts_to_file(text="Hello, my name is Manmay , how are you?",
-                file_path="output.wav")
+tts.tts_to_file(
+    text="Hello, my name is Manmay , how are you?",
+    file_path="output.wav",
+)
 ```
 
 Using 🐸TTS Command line:
@@ -85,7 +94,7 @@ tts --model_name  tts_models/en/multi-dataset/tortoise-v2 \
 
 ## TortoiseArgs
 ```{eval-rst}
-.. autoclass:: TTS.tts.models.tortoise.TortoiseArgs
+.. autoclass:: TTS.tts.configs.tortoise_config.TortoiseArgs
     :members:
 ```
 
